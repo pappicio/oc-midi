@@ -12,6 +12,8 @@ body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,"Seg
 header{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin:18px 0}
 h1{font-size:26px;margin:0;flex:1 1 200px}
 h1 small{font-size:13px;color:var(--dim);font-weight:400}
+h1 .badge{font-size:13px;font-weight:600;vertical-align:middle;padding:2px 10px;border:1px solid var(--line);border-radius:99px;white-space:nowrap}
+.badge.soc{color:var(--green);border-color:var(--green)}.badge.tunneled{color:var(--acc);border-color:var(--acc)}
 h2{font-size:18px;margin:26px 0 8px}
 button,select,input{font:inherit;color:var(--fg);background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px}
 button{cursor:pointer;min-height:40px}
@@ -53,7 +55,7 @@ dialog .row{justify-content:flex-end}
 <body>
 <div class="wrap">
 <header>
-  <h1>OC MIDI <small id="ver"></small></h1>
+  <h1>OC MIDI <small id="ver"></small> <span id="mode" class="badge" hidden></span></h1>
   <button id="bImp" class="pri" data-t="imp"></button>
   <select id="lang" aria-label="Lingua / Language"><option value="auto">Auto</option><option value="it">Italiano</option><option value="en">English</option></select>
   <input type="file" id="file" accept=".mid,.midi,audio/midi" multiple hidden>
@@ -151,7 +153,7 @@ function draw(){const a=document.activeElement,box=$('songs');if(open&&box.query
  bad.forEach(f=>{const m=el('div','msg warn');m.append(el('span','',L.badn+f),btn(L.ren,async()=>{await api('rename?file='+enc(f),'');await load()}));$('bad').append(m)})}
 function bar(){$('nT').textContent=st.playing?nice(st.playing):'OC MIDI';const pr=st.print=='printing'||st.print=='paused';
  $('nS').textContent=st.error?st.error:!st.module?L.nomod:pr?L.printing:(st.playing?L.playing:L.ready)+(st.mode=='tunneled'?L.tunP:'');$('bStop').disabled=!st.playing;$('pend').hidden=!!st.error||st.loaded||!st.installed;$('sbc').hidden=!!st.error||st.installed}
-async function poll(){try{const o=JSON.stringify(st);st=await api('state');$('ver').textContent=st.version;if(st.version!=VER&&!oldv){oldv=1;msg(L.old.replace('%1',st.version).replace('%2',VER),1)}if(o!=JSON.stringify(st))draw();bar()}catch(e){$('nS').textContent=L.noconn}}
+async function poll(){try{const o=JSON.stringify(st);st=await api('state');$('ver').textContent=st.version;if(st.mode){const m=$('mode');m.hidden=false;m.className='badge '+st.mode;m.textContent=st.mode=='tunneled'?'Tunneled':'SoC'}if(st.version!=VER&&!oldv){oldv=1;msg(L.old.replace('%1',st.version).replace('%2',VER),1)}if(o!=JSON.stringify(st))draw();bar()}catch(e){$('nS').textContent=L.noconn}}
 async function load(){const r=await api('songs');songs=r.songs;bad=r.badnames;folder=r.folder;draw();vol()}
 let volBusy=0;function vol(){if(volBusy||document.activeElement==$('vol'))return;const v=[...new Set(songs.map(s=>s.level))];$('vol').value=v.length?Math.max(...v):80;$('volV').textContent=v.length>1?L.mix:$('vol').value}
 $('bImp').onclick=()=>$('file').click();
