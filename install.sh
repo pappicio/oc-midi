@@ -1,5 +1,5 @@
 #!/bin/sh
-# oc-midi: Creator 5 in SoC mode. No extra packages needed. oc-plugin restarts Klipper at the end.
+# oc-midi: Creator 5, in SoC or tunneled mode. No extra packages needed. oc-plugin restarts Klipper at the end.
 set -eu
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 [ -d /usr/data/opencreator/klipper/config ] || { echo "ERROR: oc-midi runs on the Creator 5 with OpenCreator"; exit 1; }

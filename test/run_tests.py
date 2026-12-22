@@ -6,7 +6,8 @@ import jinja2
 R = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); W = R + "/test/work"; C = W + "/config"; K = sys.argv[1]; BIN = sys.argv[2:]
 shutil.rmtree(W, 1); os.makedirs(C)
 sp = importlib.util.spec_from_file_location("m", K + "/klippy/extras/creator5_midi.py"); M = importlib.util.module_from_spec(sp); sp.loader.exec_module(M)
-ENV = dict(os.environ, OC_MIDI_DATA=W + "/data", OC_MIDI_CONFIG=C, OC_MIDI_TUNNEL_MARK=W + "/tunneled.sh", OC_MOONRAKER_URL="http://127.0.0.1:17299")
+ENV = dict(os.environ, OC_MIDI_DATA=W + "/data", OC_MIDI_CONFIG=C, OC_MIDI_TUNNEL_MARK=W + "/tunneled.sh", OC_MOONRAKER_URL="http://127.0.0.1:17299", OC_MIDI_URL_FILE=W + "/url", OC_MIDI_PWM_DUMP=W + "/pwm.raw", OC_MIDI_PWM_WAIT="1", PATH=W + "/bin:" + os.environ["PATH"])
+os.makedirs(W + "/bin"); open(W + "/bin/cmd_pwm", "w").write("#!/bin/sh\necho \"$@\" >> %s/cmd.log\n[ $1 != config ]\n" % W); os.chmod(W + "/bin/cmd_pwm", 0o755)
 rd = lambda f: open(C + "/" + f).read()
 def wr(f, s): open(C + "/" + f, "w").write(s)
 
@@ -44,7 +45,7 @@ class Printer:
                 assert .1 <= float(a["SPEED"]) <= 10 and 1 <= int(a["LEVEL"]) <= 100; ch = int(a["CHANNEL"])
                 M.song_events(open(p, "rb").read(), ch - 1 if ch else None, float(a["SPEED"])); s.playing = a["FILE"]
             elif c == "C5_MIDI_STOP": s.playing = None
-            elif c == "C5_MIDI_LIST": pass
+            elif c in ("C5_MIDI_LIST", "M400"): pass
             elif c == "UPDATE_DELAYED_GCODE": s.timers[a["ID"]] = 1
             elif c == "SET_GCODE_VARIABLE": s.vars[a["MACRO"]][a["VARIABLE"]] = eval(a["VALUE"])
             elif "gcode_macro " + c in s.cfg: s.run(s.render(s.cfg["gcode_macro " + c]["gcode"]))
@@ -84,7 +85,7 @@ r = inst("--install"); assert r.returncode == 0, r.stdout
 assert rd("printer.cfg") == "[include printer.misc.cfg]\n\n[include my-printer.cfg]\n\n" + SAVE and rd("printer.cfg.bak-oc-midi").endswith(SAVE) and os.stat(C + "/printer.cfg").st_mode & 0o777 == 0o600
 assert rd("my-printer.cfg").endswith("\n[include midi.cfg]\n"); a = rd("printer.cfg"), rd("my-printer.cfg"), rd("midi.cfg")
 assert inst("--install").returncode == 0 and a == (rd("printer.cfg"), rd("my-printer.cfg"), rd("midi.cfg"))         # again: no change
-c = load(); assert c["creator5_midi"] == {"level": "60", "folder": C + "/midi"}, c["creator5_midi"]
+c = load(); assert c["creator5_midi"] == {"level": "80", "folder": C + "/midi"}, c["creator5_midi"]
 assert inst("--uninstall").returncode == 0 and not os.path.exists(C + "/midi.cfg") and "midi.cfg" not in rd("my-printer.cfg") and load()["creator5_midi"] == {"level": "100"} and len(os.listdir(C + "/midi")) == 12
 # 2. the user already has my-printer.cfg, without a final newline, included in its own way
 wr("printer.cfg", "[include printer.misc.cfg]\n[include ./my-printer.cfg]  # mine\n[printer]\nkinematics: corexy\n"); wr("my-printer.cfg", "[gcode_macro MINE]\ngcode:\n    G28\n#[include midi.cfg]"); p0 = rd("printer.cfg")
@@ -102,13 +103,13 @@ try:
     for x in s["songs"]:
         ev, ms = M.song_events(open(C + "/midi/" + x["file"], "rb").read()); assert not x["error"] and x["notes"] == sum(e[1] == 1 for e in ev) and abs(x["sec"] * 1000 - ms) < 60, (x, ms)
     st = A("api/state")[1]; assert st["module"] and st["loaded"] and not st["playing"] and not st["error"], st
-    assert A("api/play?file=jingle_bells.mid", "")[0] == 200 and P.playing == "jingle_bells.mid" and P.log[-1] == 'C5_MIDI FILE="jingle_bells.mid" SPEED=1 LEVEL=60 TRANSPOSE=12 CHANNEL=0'
+    assert A("api/play?file=jingle_bells.mid", "")[0] == 200 and P.playing == "jingle_bells.mid" and P.log[-1] == 'C5_MIDI FILE="jingle_bells.mid" SPEED=1 LEVEL=80 TRANSPOSE=12 CHANNEL=0'
     assert A("api/play?file=avvio.mid", "")[0] == 200 and P.playing == "avvio.mid" and A("api/state")[1]["playing"] == "avvio.mid"
     assert A("api/stop", "")[0] == 200 and P.playing is None; print("ok play/stop")
     # macros
     S = lambda f, **k: A("api/song?file=" + f, urllib.parse.urlencode(k))
     assert S("jingle_bells.mid", macro="midi_jingle", speed="1.25", level=80, transpose=0, channel=1, event="complete")[0] == 200
-    for bad, code in (("END_PRINT", 409), ("PLAY_MIDI", 409), ("G28", 400), ("G2A", 400), ("A B", 400), ("_X", 400), ("AB\n[x]", 400), ("MI2DI", 400)): assert S("avvio.mid", macro=bad)[0] == code, bad
+    for bad, code in (("END_PRINT", 409), ("MIDI_STOP", 409), ("PLAY_MIDI", 409), ("G28", 400), ("G2A", 400), ("A B", 400), ("_X", 400), ("AB\n[x]", 400), ("MI2DI", 400)): assert S("avvio.mid", macro=bad)[0] == code, bad
     assert S("avvio.mid", macro="MIDI_JINGLE")[0] == 409 and S("avvio.mid", macro="MIDI_AVVIO2", event="start")[0] == 200 and S("errore.mid", event="error")[0] == 200 and S("stampa_annullata.mid", event="cancelled")[0] == 200
     assert S("stampa_finita.mid", event="complete")[0] == 200 and [x["event"] for x in A("api/songs")[1]["songs"] if x["file"] == "jingle_bells.mid"] == ["none"]
     assert not A("api/state")[1]["loaded"] and A("api/restart", "")[0] == 200 and A("api/state")[1]["loaded"]
@@ -133,7 +134,40 @@ try:
     shutil.copy(C + "/midi/avvio.mid", C + "/midi/a b'c.mid"); assert A("api/songs")[1]["badnames"] == ["a b'c.mid"] and A("api/rename?file=" + urllib.parse.quote("a b'c.mid"), "")[0] == 200 and os.path.exists(C + "/midi/a_b_c.mid")
     for bad in ("../printer.cfg", "../midi.cfg", "x/../../printer.cfg", "none.mid"): assert A("api/delete?file=" + urllib.parse.quote(bad, safe=""), "")[0] == 404 and A("api/file?file=" + urllib.parse.quote(bad, safe=""))[0] == 404 and A("api/rename?to=q&file=" + urllib.parse.quote(bad, safe=""), "")[0] in (400, 404)
     assert A("api/delete?file=mia_canzone.mid", "")[0] == 200 and "MIDI_JINGLE" not in rd("midi.cfg") and A("api/play?file=avvio.mid", "", False)[0] == 403; load(); print("ok files")
-    open(W + "/tunneled.sh", "w").close(); os.chmod(W + "/tunneled.sh", 0o755); assert A("api/state")[1]["error"] == "tunneled" and A("api/play?file=avvio.mid", "")[0] == 409; os.remove(W + "/tunneled.sh")
+    # tunneled: the daemon plays, the SBC gets the macros
+    SB = {"printer.cfg": "[include printer.misc.cfg]\n[include my-printer.cfg]\n\n" + SAVE, "my-printer.cfg": "[gcode_macro SBC]\ngcode:\n    G28"}; Q = dict(state="standby", rev=None, restarts=0, log=[])
+    class S2(H):
+        def do_GET(self):
+            if self.path.startswith("/server/files/config/"):
+                f = SB.get(self.path[21:]); b = (f or "{}").encode(); self.send_response(200 if f is not None else 404); self.send_header("Content-Length", str(len(b))); self.end_headers(); return self.wfile.write(b)
+            if self.path == "/printer/gcode/help": return self.out({"result": {"SBCMD": "x"}})
+            if self.path == "/printer/objects/list": return self.out({"result": {"objects": []}})
+            self.out({"result": {"status": dict({"print_stats": {"state": Q["state"]}}, **({"gcode_macro _OC_MIDI": {"rev": Q["rev"]}} if Q["rev"] else {}))}})
+        def do_DELETE(self): del SB[self.path[21:]]; self.out({})
+        def do_POST(self):
+            b = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            if self.path == "/printer/restart": Q["restarts"] += 1; m = re.search(r"variable_rev: (\d+)", SB.get("midi.cfg", "")); Q["rev"] = m and int(m[1]); return self.out({})
+            bd = re.search("boundary=(.+)", self.headers["Content-Type"])[1]; parts = b.split("--" + bd); assert parts[-1] == "--\r\n" and parts[1].endswith("\r\n\r\nconfig\r\n")
+            hd, tx = parts[2].split("\r\n\r\n", 1); n = re.search('filename="(.+?)"', hd)[1]; SB[n] = tx[:-2]; Q["log"].append(n); self.out({}, 201)
+    s2 = ThreadingHTTPServer(("127.0.0.1", 17298), S2); threading.Thread(target=s2.serve_forever, daemon=True).start()
+    open(W + "/tunneled.sh", "w").close(); os.chmod(W + "/tunneled.sh", 0o755); assert "SBC address unknown" in A("api/state")[1]["error"] and A("api/play?file=avvio.mid", "")[0] == 502
+    open(W + "/url", "w").write("http://127.0.0.1:17298\n"); t = A("api/state")[1]; assert t["mode"] == "tunneled" and not t["installed"] and not t["error"], t
+    def wave(f, **k):
+        S(f, **k); a = A("api/play?file=" + f, ""); assert a[0] == 200, a; time.sleep(1.2); assert A("api/state")[1]["playing"] == f; w = open(W + "/pwm.raw", "rb").read(); assert A("api/stop", "")[0] == 200 and A("api/state")[1]["playing"] == ""; return [x[0] - 500 for x in struct.iter_unpack("<h", w)]
+    n0 = len(P.log); w = wave("errore.mid", level=100, speed=1, transpose=12); assert len(P.log) == n0
+    ev, ms = M.song_events(open(C + "/midi/errore.mid", "rb").read()); assert abs(len(w) - ms * 16) <= 32, (len(w), ms * 16)
+    for a in [e for e in ev if e[1] == 1]:                                     # each note has its pitch
+        x = w[a[0] * 16 + 320:a[0] * 16 + 320 + 2400]; z = [i for i in range(1, len(x)) if x[i - 1] < 0 <= x[i]]; f = (len(z) - 1) * 16000 / (z[-1] - z[0]); want = 440 * 2 ** ((a[3] + 12 - 69) / 12); assert abs(f - want) < want * .004, (f, want)
+    assert 250 < max(w) <= 480 and max(wave("errore.mid", level=50)) < max(w) * .55
+    cl = open(W + "/cmd.log").read().split("\n"); assert cl[:5] == ["config pc12 freq=50000000 max_level=300 active_level=1 accuracy_priority=freq", "set_level pc12 100", "set_prescale pc12 6", "set_wc pc12 1 0", "enable_channels pc12"] and sum("config" in x for x in cl) == 1 and cl[-3:] == ["set_wc pc12 1 0", "disable_channels pc12", ""], cl
+    A("api/play?file=errore.mid", ""); A("api/play?file=avvio.mid", ""); assert A("api/state")[1]["playing"] == "avvio.mid"; Q["state"] = "printing"; time.sleep(3.2); assert A("api/state")[1]["playing"] == "" and "Not while" in A("api/play?file=avvio.mid", "")[1]["error"] and A("api/restart", "")[0] == 409; Q["state"] = "standby"; print("ok tunneled play")
+    m0, p0 = SB["my-printer.cfg"], SB["printer.cfg"]; assert A("api/sbc", "")[0] == 200 and SB["my-printer.cfg"] == m0 + "\n\n[include midi.cfg]\n" and SB["my-printer.cfg.bak-oc-midi"] == m0 and SB["printer.cfg"] == p0 and Q["log"][0] == "midi.cfg"
+    assert "creator5_midi" not in SB["midi.cfg"] and '[gcode_macro MIDI_AVVIO2]\ndescription: MIDI: avvio.mid\ngcode:\n    RUN_SHELL_COMMAND CMD=oc_midi PARAMS="http://127.0.0.1:18795/api/play?file=avvio.mid"' in SB["midi.cfg"] and "_OC_MIDI_WATCH" in SB["midi.cfg"]
+    t = A("api/state")[1]; assert t["installed"] and not t["loaded"]; assert A("api/restart", "")[0] == 200 and A("api/state")[1]["loaded"]; n = len(Q["log"]); assert A("api/sbc", "")[0] == 200 and len(Q["log"]) == n
+    assert S("errore.mid", macro="SBCMD")[0] == 409 and S("errore.mid", macro="MIDI_ERR")[0] == 200 and "MIDI_ERR" in SB["midi.cfg"] and "MIDI_ERR" in rd("midi.cfg") and "RUN_SHELL" not in rd("midi.cfg")
+    if shutil.which("curl"):                                                  # the macro's own command
+        c = re.search(r"command: (.+)", SB["midi.cfg"])[1].split() + ["http://127.0.0.1:18795/api/play?file=avvio.mid"]; assert '"ok":true' in subprocess.run(c, capture_output=True, text=True).stdout and A("api/state")[1]["playing"] == "avvio.mid"; assert '"ok":true' in subprocess.run(c[:-1] + ["http://127.0.0.1:18795/api/stop"], capture_output=True, text=True).stdout
+    os.remove(W + "/tunneled.sh"); assert A("api/state")[1]["mode"] == "soc" and A("api/play?file=avvio.mid", "")[0] == 200 and P.playing == "avvio.mid"; P.playing = None; print("ok sbc macros")
     d.terminate(); assert d.wait(5) == 0; d = subprocess.Popen(BIN + ["--dir", R, "--port", "18795"], env=ENV); time.sleep(1); n = [x["file"] for x in A("api/songs")[1]["songs"]]; assert "jingle_bells.mid" not in n and [x["macro"] for x in A("api/songs")[1]["songs"] if x["file"] == "avvio.mid"] == ["MIDI_AVVIO2"]
-    assert inst("--uninstall").returncode == 0; load(); assert rd("my-printer.cfg").startswith("[gcode_macro MINE]") and "\n[include midi.cfg]" not in rd("my-printer.cfg"); print("ok restart/uninstall\nALL TESTS PASSED")
+    assert inst("--uninstall").returncode == 0; load(); assert "midi.cfg" not in SB and SB["my-printer.cfg"] == m0 + "\n\n" and SB["printer.cfg"] == p0; assert rd("my-printer.cfg").startswith("[gcode_macro MINE]") and "\n[include midi.cfg]" not in rd("my-printer.cfg"); print("ok restart/uninstall\nALL TESTS PASSED")
 finally: d.kill()

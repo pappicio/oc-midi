@@ -1,9 +1,12 @@
 /*
  * oc-midi: MIDI files on the Creator 5's buzzer, from a web page (oc-plugin startup item).
  *
- * The sound comes from OpenCreator's own [creator5_midi] module (C5_MIDI): this plugin manages its files
- * and writes config/midi.cfg, with a macro for every song that has one and the songs that start by
+ * SoC mode: the sound comes from OpenCreator's own [creator5_midi] module (C5_MIDI). This plugin manages its
+ * files and writes config/midi.cfg, with a macro for every song that has one and the songs that start by
  * themselves (print finished, cancelled, error, Klipper started).
+ *
+ * Tunneled mode: Klipper runs on the SBC, far from the buzzer. The songs stay here and this daemon plays them,
+ * with the mixer of OpenCreator's c5_buzzer.c; the SBC gets a midi.cfg whose macros ask this daemon to play.
  *
  *   oc-midi [--port N] [--dir PLUGIN_DIR]     the daemon
  *   oc-midi --dir PLUGIN_DIR --install        midi.cfg, included from my-printer.cfg, included from printer.cfg
@@ -21,6 +24,7 @@
 #include <math.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -28,16 +32,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION     "1.0.0"
+#define VERSION     "1.1.0"
 #define DATA_DIR    "/usr/data/opencreator/oc-midi-data"
 #define CONFIG_DIR  "/usr/data/opencreator/klipper/config"
 #define TUNNEL_MARK "/usr/data/opencreator/tunneled/tunneled.sh"
+#define URL_FILE    "/usr/data/opencreator/plugins/.moonraker-url"   /* oc-plugin: the SBC's Moonraker */
 #define SOC_MOON    "http://127.0.0.1:7125"
 #define MAX_HEADER  8192
 #define MAX_BODY    (1024 * 1024)
@@ -49,6 +57,8 @@
 static char g_dir[512] = ".", g_data[512], g_cfg[512], g_midi[540], g_apikey[128];
 static int g_port = 8795, g_srv = -1;
 static volatile sig_atomic_t g_stop;
+static pid_t g_child;              /* the player, in tunneled mode */
+static char g_playing[100], g_playerr[200], g_local_ip[64];
 
 /* ---- helpers --------------------------------------------------------------- */
 
@@ -254,8 +264,6 @@ static double clampd(double v, double lo, double hi) { return v < lo ? lo : v > 
 
 /* ---- MIDI check (same limits as creator5_midi.py) ------------------------------------ */
 
-typedef struct { uint32_t tick; uint32_t us; } tempo_t;
-
 static uint32_t be(const uint8_t *p, int n) { uint32_t v = 0; while (n--) v = v << 8 | *p++; return v; }
 static int varlen(const uint8_t *d, size_t end, size_t *p, uint32_t *v)
 {
@@ -268,31 +276,31 @@ static int varlen(const uint8_t *d, size_t end, size_t *p, uint32_t *v)
     }
     return -1;
 }
-static int cmp_tempo(const void *a, const void *b)
+enum { EV_NOTE_OFF, EV_NOTE_ON, EV_VOLUME, EV_ALL_OFF, EV_TEMPO };
+typedef struct { uint32_t at, order; uint8_t kind, channel, note; uint32_t value; } ev_t;    /* at: ticks, then ms */
+
+/* Same tick: tempo and volume first, then note-offs, then note-ons */
+static int cmp_ev(const void *a, const void *b)
 {
-    uint32_t x = ((const tempo_t *)a)->tick, y = ((const tempo_t *)b)->tick;
-    return x < y ? -1 : x > y;
-}
-static double tick_ms(const tempo_t *t, int n, uint32_t tick, int div)
-{
-    double ms = 0, us = 500000;
-    uint32_t last = 0;
-    int i;
-    for (i = 0; i < n && t[i].tick < tick; i++) {
-        ms += (t[i].tick - last) * us / div / 1000;
-        last = t[i].tick;
-        us = t[i].us;
-    }
-    return ms + (tick - last) * us / div / 1000;
+    static const uint8_t RANK[] = { 1, 2, 0, 1, 0 };
+    const ev_t *x = a, *y = b;
+    if (x->at != y->at)
+        return x->at < y->at ? -1 : 1;
+    if (RANK[x->kind] != RANK[y->kind])
+        return RANK[x->kind] - RANK[y->kind];
+    return x->order < y->order ? -1 : x->order > y->order;
 }
 
-/* Number of notes (or -1 with a message) and the length in ms */
-static int midi_info(const uint8_t *d, size_t n, double *ms, char *err, size_t esz)
+/* Reads a file: number of notes (or -1 with a message), length in ms and, if out isn't NULL, the events in ms
+ * without the leading silence (channel 0: all) */
+static int midi_read(const uint8_t *d, size_t n, double speed, int only, ev_t **out, int *count, double *ms, char *err,
+                     size_t esz)
 {
-    tempo_t *t = NULL, *w;
+    ev_t *t = NULL, *w;
     size_t p, end;
-    int notes = 0, nt = 0, cap = 0, tracks, div;
-    uint32_t v, first = UINT32_MAX, last = 0;
+    int notes = 0, nt = 0, cap = 0, tracks, div, i, k;
+    uint32_t v, last = 0;
+    double now = 0, first = -1, us = 500000;
 
     if (n < 14 || memcmp(d, "MThd", 4)) {
         snprintf(err, esz, "not a MIDI file");
@@ -314,6 +322,8 @@ static int midi_info(const uint8_t *d, size_t n, double *ms, char *err, size_t e
         end = p + 8 + be(d + p + 4, 4);
         p += 8;
         while (p < end) {
+            ev_t e = { 0 };
+            int use = 0;
             if (varlen(d, end, &p, &v) || p >= end)
                 goto bad;
             tick += v;
@@ -326,61 +336,349 @@ static int midi_info(const uint8_t *d, size_t n, double *ms, char *err, size_t e
                 if (varlen(d, end, &p, &v) || v > end - p)
                     goto bad;
                 if (kind == 0x51 && v == 3) {
-                    if (nt == cap) {
-                        cap = cap ? cap * 2 : 16;
-                        if (!(w = realloc(t, (size_t)cap * sizeof *t)))
-                            abort();
-                        t = w;
-                    }
-                    t[nt].tick = tick;
-                    t[nt++].us = be(d + p, 3);
+                    e.kind = EV_TEMPO;
+                    e.value = be(d + p, 3);
+                    use = 1;
                 }
                 p += v;
                 if (kind == 0x2f)
                     break;
-                continue;
-            }
-            if (d[p] == 0xf0 || d[p] == 0xf7) {
+            } else if (d[p] == 0xf0 || d[p] == 0xf7) {
                 p++;
                 if (varlen(d, end, &p, &v) || v > end - p)
                     goto bad;
                 p += v;
+            } else {
+                if (d[p] & 0x80)
+                    status = d[p++];
+                else if (!status)
+                    goto bad;
+                k = status & 0xf0;
+                if (k == 0xc0 || k == 0xd0) {
+                    p++;
+                    continue;
+                }
+                if (p + 2 > end)
+                    goto bad;
+                e.channel = status & 0x0f;
+                e.note = d[p] & 0x7f;
+                e.value = d[p + 1] & 0x7f;
+                p += 2;
+                use = !only || e.channel == only - 1;
+                if (k == 0x90 && e.value)
+                    e.kind = EV_NOTE_ON;
+                else if (k == 0x80 || k == 0x90)
+                    e.kind = EV_NOTE_OFF;
+                else if (k == 0xb0 && e.note == 7)
+                    e.kind = EV_VOLUME;
+                else if (k == 0xb0 && (e.note == 120 || e.note == 123))
+                    e.kind = EV_ALL_OFF;
+                else
+                    use = 0;
+            }
+            if (!use)
                 continue;
+            if (nt == cap) {
+                cap = cap ? cap * 2 : 256;
+                if (!(w = realloc(t, (size_t)cap * sizeof *t)))
+                    abort();
+                t = w;
             }
-            if (d[p] & 0x80)
-                status = d[p++];
-            else if (!status)
-                goto bad;
-            if ((status & 0xf0) == 0xc0 || (status & 0xf0) == 0xd0) {
-                p++;
-                continue;
-            }
-            if (p + 2 > end)
-                goto bad;
-            if ((status & 0xf0) == 0x90 && d[p + 1]) {
-                notes++;
-                if (tick < first)
-                    first = tick;
-            }
-            if ((status & 0xe0) == 0x80 && tick > last)
-                last = tick;
-            p += 2;
+            e.at = tick;
+            e.order = (uint32_t)nt;
+            t[nt++] = e;
         }
+    }
+    if (nt)
+        qsort(t, (size_t)nt, sizeof *t, cmp_ev);
+    for (i = k = 0; i < nt; i++) {
+        now += (double)(t[i].at - last) * us / div / 1e3 / speed;
+        last = t[i].at;
+        if (t[i].kind == EV_TEMPO) {
+            us = t[i].value;
+            continue;
+        }
+        if (t[i].kind == EV_NOTE_ON) {
+            notes++;
+            if (first < 0)
+                first = now;
+        }
+        t[k] = t[i];
+        /* before the first note: marked, moved to 0 below */
+        t[k++].at = first < 0 ? 0 : (uint32_t)(now - first);
     }
     if (!notes) {
         snprintf(err, esz, "no notes in this file");
         free(t);
         return -1;
     }
-    if (nt)
-        qsort(t, (size_t)nt, sizeof *t, cmp_tempo);
-    *ms = tick_ms(t, nt, last, div) - tick_ms(t, nt, first, div);
-    free(t);
+    *ms = now - first;
+    if (out) {
+        *out = t;
+        *count = k;
+    } else
+        free(t);
     return notes;
 bad:
     snprintf(err, esz, "damaged MIDI file");
     free(t);
     return -1;
+}
+static int midi_info(const uint8_t *d, size_t n, double *ms, char *err, size_t esz)
+{
+    return midi_read(d, n, 1, 0, NULL, NULL, ms, err, esz);
+}
+
+/* ---- buzzer player (tunneled mode), in its own process ---------------------------------------
+ * The mixer and its timing are those of klippy/chelper/c5_buzzer.c of OpenCreator's Kalico (GPLv3). */
+
+#define SAMPLE_RATE 16000
+#define SAMPLES_PER_MS (SAMPLE_RATE / 1000)
+#define PWM_CHANNEL "pc12"
+#define PWM_PERIOD 1000             /* counts: a 64 kHz carrier */
+#define PWM_MARGIN 20
+#define DUTY_STEP 4
+#define PWM_REQUEST 0x8001500B      /* /dev/jz_pwm */
+#define PWM_SET_WC 0xC004502D
+#define PWM_RETRIES 20
+#define SPIN_S 20e-6
+#define RESYNC_S 0.005
+#define RT_PRIORITY 20
+#define AUDIO_CPU 1
+#define VOICES 24
+#define DRUMS 4
+#define DRUM_CHANNEL 9
+#define GAIN 0.6f
+#define HELD_FLOOR 0.35f
+#define HELD_FADE 0.0015f
+
+static struct { uint32_t phase, step; float amp, env; uint8_t channel, note, on; } voices[VOICES];
+static struct { float env, fade, amp, value; int hold, count; } drums[DRUMS];
+static float ch_volume[16];
+static uint32_t noise = 0xace1;
+static int pwm_fd = -1, pwm_index, next_drum;
+static FILE *pwm_dump;              /* tests: the duty values go to a file, at full speed */
+
+static void run_event(const ev_t *e, int transpose)
+{
+    int i, v = -1;
+    switch (e->kind) {
+    case EV_NOTE_ON:
+        if (e->channel == DRUM_CHANNEL) {
+            int k = e->note == 35 || e->note == 36, sn = e->note == 38 || e->note == 40;
+            i = next_drum;
+            next_drum = (next_drum + 1) % DRUMS;
+            drums[i].env = 1.f;
+            drums[i].count = 0;
+            drums[i].hold = k ? 8 : 1;
+            drums[i].fade = k ? 0.992f : sn ? 0.996f : 0.985f;
+            drums[i].amp = (float)e->value / 127.f * (k ? 1.2f : sn ? 1.f : 0.5f);
+            break;
+        }
+        for (i = 0; i < VOICES && v < 0; i++)
+            if (!voices[i].on)
+                v = i;
+        if (v < 0)
+            for (v = 0, i = 1; i < VOICES; i++)
+                if (voices[i].env < voices[v].env)
+                    v = i;
+        voices[v].step = (uint32_t)(int64_t)fmin(440. * pow(2, (e->note + transpose - 69) / 12.) * 4294967296. / SAMPLE_RATE,
+                                                 2147483647.);
+        voices[v].amp = (float)e->value / 127.f;
+        voices[v].env = 1.f;
+        voices[v].channel = e->channel;
+        voices[v].note = e->note;
+        voices[v].on = 1;
+        break;
+    case EV_NOTE_OFF:
+        for (i = 0; i < VOICES; i++)
+            if (voices[i].on && voices[i].channel == e->channel && voices[i].note == e->note) {
+                voices[i].on = 0;
+                break;
+            }
+        break;
+    case EV_VOLUME:
+        ch_volume[e->channel] = (float)e->value / 127.f;
+        break;
+    case EV_ALL_OFF:
+        for (i = 0; i < VOICES; i++)
+            if (voices[i].channel == e->channel)
+                voices[i].on = 0;
+        break;
+    }
+}
+static void mix_block(float *out, float gain)
+{
+    int i, s;
+    memset(out, 0, SAMPLES_PER_MS * sizeof *out);
+    for (i = 0; i < VOICES; i++) {
+        float level;
+        if (!voices[i].on)
+            continue;
+        level = voices[i].amp * voices[i].env * ch_volume[voices[i].channel];
+        for (s = 0; s < SAMPLES_PER_MS; s++) {
+            voices[i].phase += voices[i].step;
+            out[s] += voices[i].phase & 0x80000000u ? level : -level;
+        }
+        if (voices[i].env > HELD_FLOOR)
+            voices[i].env -= voices[i].env * HELD_FADE;
+    }
+    for (i = 0; i < DRUMS; i++) {
+        if (drums[i].env < 0.01f)
+            continue;
+        for (s = 0; s < SAMPLES_PER_MS; s++) {
+            if (drums[i].count-- <= 0) {
+                drums[i].count = drums[i].hold - 1;
+                noise = noise * 1664525u + 1013904223u;
+                drums[i].value = noise & 0x80000000u ? 1.f : -1.f;
+            }
+            out[s] += drums[i].value * drums[i].amp * drums[i].env * ch_volume[DRUM_CHANNEL];
+            drums[i].env *= drums[i].fade;
+        }
+    }
+    for (s = 0; s < SAMPLES_PER_MS; s++)
+        out[s] = fmaxf(-1.f, fminf(1.f, out[s] * gain));
+}
+static int write_wc(int high, int low)
+{
+    uint32_t arg[2] = { (uint32_t)pwm_index, (uint32_t)high << 16 | (uint32_t)low };
+    int i;
+    for (i = 0; i < PWM_RETRIES; i++)
+        if (ioctl(pwm_fd, PWM_SET_WC, arg) == 0)
+            return 1;
+    return 0;
+}
+static void sleep_until(double when)
+{
+    double wait = when - mono();
+    if (wait > 0) {
+        struct timespec ts = { (time_t)wait, (long)(fmod(wait, 1) * 1e9) };
+        nanosleep(&ts, NULL);
+    }
+}
+static void sound(const ev_t *ev, int count, uint32_t length, int transpose, int level)
+{
+    const double step = 1.0 / SAMPLE_RATE;
+    const int swing = PWM_PERIOD / 2 - PWM_MARGIN;
+    struct sched_param rt = { .sched_priority = RT_PRIORITY };
+    float mix[SAMPLES_PER_MS];
+    double start;
+    uint32_t t;
+    int last = -1, next = 0, i, s;
+    cpu_set_t cpus;
+    for (i = 0; i < 16; i++)
+        ch_volume[i] = 100 / 127.f;
+    if (!pwm_dump) {
+        CPU_ZERO(&cpus);
+        CPU_SET(AUDIO_CPU, &cpus);
+        sched_setaffinity(0, sizeof cpus, &cpus);
+        sched_setscheduler(0, SCHED_FIFO, &rt);
+    }
+    start = mono();
+    for (t = 0; t < length && !g_stop; t++) {
+        if (!pwm_dump)
+            sleep_until(start - step);
+        while (next < count && ev[next].at <= t)
+            run_event(&ev[next++], transpose);
+        mix_block(mix, GAIN * (float)level / 100.f);
+        for (s = 0; s < SAMPLES_PER_MS; s++) {
+            int high = (PWM_PERIOD / 2 + (int)(mix[s] * swing)) & ~(DUTY_STEP - 1);
+            if (pwm_dump) {
+                fwrite(&(int16_t){ (int16_t)high }, 2, 1, pwm_dump);
+                continue;
+            }
+            if (high == last)
+                continue;
+            sleep_until(start + s * step - SPIN_S);
+            while (mono() < start + s * step)
+                ;
+            if (write_wc(high, PWM_PERIOD - high))
+                last = high;
+        }
+        start += SAMPLES_PER_MS * step;
+        if (mono() - start > RESYNC_S)
+            start = mono();
+    }
+    if (pwm_dump) {
+        fclose(pwm_dump);
+        while (!g_stop && getenv("OC_MIDI_PWM_WAIT"))
+            usleep(20000);
+    } else
+        write_wc(1, 0);
+}
+
+/* One cmd_pwm command (the vendor's PWM tool). Killed after 3 s. 0 = done. */
+static int cmd_pwm(const char *a, const char *b, const char *c, const char *d, const char *e, const char *f)
+{
+    pid_t pid = fork();
+    int st, i;
+    if (pid < 0)
+        return -1;
+    if (!pid) {
+        int nul = open("/dev/null", O_RDWR);
+        dup2(nul, 0);
+        dup2(nul, 1);
+        dup2(nul, 2);
+        signal(SIGTERM, SIG_DFL);
+        execlp("cmd_pwm", "cmd_pwm", a, b, c, d, e, f, (char *)NULL);
+        _exit(127);
+    }
+    for (i = 0; i < 300; i++) {
+        if (waitpid(pid, &st, WNOHANG) == pid)
+            return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        usleep(10000);
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, &st, WNOHANG);
+    return -1;
+}
+
+/* The channel is set up once: the kernel refuses it (harmlessly) when it is already working, and asking again
+ * and again can hang the driver. */
+static int buzzer_ready(char *err, size_t esz)
+{
+    static int done;
+    int rc;
+    if (done)
+        return 0;
+    rc = cmd_pwm("config", PWM_CHANNEL, "freq=50000000", "max_level=300", "active_level=1", "accuracy_priority=freq");
+    if (rc == 127 || rc < 0) {
+        snprintf(err, esz, rc == 127 ? "cmd_pwm not found on this printer" : "the buzzer driver does not answer");
+        return -1;
+    }
+    cmd_pwm("set_level", PWM_CHANNEL, "100", NULL, NULL, NULL);
+    cmd_pwm("set_prescale", PWM_CHANNEL, "6", NULL, NULL, NULL);
+    done = 1;
+    return 0;
+}
+
+static void reap(void)
+{
+    int st;
+    if (g_child && waitpid(g_child, &st, WNOHANG) == g_child) {
+        g_child = 0;
+        g_playing[0] = 0;
+        cmd_pwm("set_wc", PWM_CHANNEL, "1", "0", NULL, NULL);
+        cmd_pwm("disable_channels", PWM_CHANNEL, NULL, NULL, NULL, NULL);
+        if (!WIFEXITED(st) || WEXITSTATUS(st))
+            snprintf(g_playerr, sizeof g_playerr, "can't open the PWM driver");
+    }
+}
+static void player_stop(void)
+{
+    int i;
+    if (!g_child)
+        return;
+    kill(g_child, SIGTERM);
+    for (i = 0; i < 100 && g_child; i++) {
+        usleep(10000);
+        reap();
+    }
+    if (g_child) {
+        kill(g_child, SIGKILL);
+        usleep(50000);
+        reap();
+    }
 }
 
 /* ---- songs and macros ------------------------------------------------------------------ */
@@ -448,7 +746,7 @@ static void defaults(song_t *s, const char *file)
     memset(s, 0, sizeof *s);
     snprintf(s->file, sizeof s->file, "%s", file);
     s->speed = 1;
-    s->level = 60;
+    s->level = 80;
     s->transpose = 12;
 }
 static void fix_song(song_t *s)
@@ -519,30 +817,42 @@ static int save_songs(const songs_t *l)
     return rc;
 }
 
-static void c5_midi(buf_t *b, const song_t *s)
+/* remote: the SBC's version, which asks http://remote to play */
+static void c5_midi(buf_t *b, const song_t *s, const char *remote)
 {
+    if (remote) {
+        b_fmt(b, "RUN_SHELL_COMMAND CMD=oc_midi PARAMS=\"http://%s/api/play?file=%s\"", remote, s->file);
+        return;
+    }
     b_fmt(b, "C5_MIDI FILE=\"%s\" SPEED=%g LEVEL=%d TRANSPOSE=%d CHANNEL=%d", s->file, s->speed, s->level, s->transpose,
           s->channel);
 }
 
 /* midi.cfg from the songs. rev: a number that changes with the content, to see if Klipper has loaded it. */
-static void build_cfg(const songs_t *l, buf_t *b, unsigned *rev)
+static void build_cfg(const songs_t *l, buf_t *b, unsigned *rev, const char *remote)
 {
     buf_t c = { 0 };
     int i, k, watch = 0;
     unsigned h = 5381;
     size_t n;
-    b_fmt(&c, "[creator5_midi]\nlevel: 60\nfolder: %s\n", g_midi);
+    if (remote)
+        b_fmt(&c, "# The songs are on the printer, and the printer plays them.\n[gcode_shell_command oc_midi]\n"
+              "command: curl -s -S -m 8 -X POST -H X-OC-Midi:1 -d x\ntimeout: 10\nverbose: False\n\n"
+              "[gcode_macro MIDI_STOP]\ndescription: MIDI: stop\ngcode:\n"
+              "    RUN_SHELL_COMMAND CMD=oc_midi PARAMS=\"http://%s/api/stop\"\n", remote);
+    else
+        b_fmt(&c, "[creator5_midi]\nlevel: 80\nfolder: %s\n\n[gcode_macro MIDI_STOP]\ndescription: MIDI: stop\ngcode:\n"
+              "    C5_MIDI_STOP\n", g_midi);
     for (i = 0; i < l->n; i++)
         if (l->v[i].macro[0]) {
             b_fmt(&c, "\n[gcode_macro %s]\ndescription: MIDI: %s\ngcode:\n    ", l->v[i].macro, l->v[i].file);
-            c5_midi(&c, &l->v[i]);
+            c5_midi(&c, &l->v[i], remote);
             b_str(&c, "\n");
         }
     for (i = 0; i < l->n; i++)
         if (l->v[i].event == 4) {
             b_str(&c, "\n# Klipper started\n[delayed_gcode _OC_MIDI_START]\ninitial_duration: 8\ngcode:\n    ");
-            c5_midi(&c, &l->v[i]);
+            c5_midi(&c, &l->v[i], remote);
             b_str(&c, "\n");
             break;
         }
@@ -561,7 +871,7 @@ static void build_cfg(const songs_t *l, buf_t *b, unsigned *rev)
             for (i = 0; i < l->n; i++)
                 if (l->v[i].event == k) {
                     b_fmt(&c, "        {%% if now == '%s' and last in ['printing', 'paused'] %%}\n            ", EVENTS[k]);
-                    c5_midi(&c, &l->v[i]);
+                    c5_midi(&c, &l->v[i], remote);
                     b_str(&c, "\n        {% endif %}\n");
                     break;
                 }
@@ -572,7 +882,7 @@ static void build_cfg(const songs_t *l, buf_t *b, unsigned *rev)
     h %= 1000000000;
     b_str(b, "# Written by the oc-midi plugin: change it from its page, edits here are replaced.\n"
              "# Included at the end of my-printer.cfg; removed when the plugin is uninstalled.\n\n");
-    b_fmt(b, "[gcode_macro _OC_MIDI]\nvariable_rev: %u\nvariable_last: ''\ngcode:\n    C5_MIDI_LIST\n\n", h);
+    b_fmt(b, "[gcode_macro _OC_MIDI]\nvariable_rev: %u\nvariable_last: ''\ngcode:\n    M400\n\n", h);
     b_add(b, c.s, c.n);
     b_free(&c);
     *rev = h;
@@ -583,7 +893,7 @@ static int write_cfg(const songs_t *l)
     buf_t b = { 0 };
     unsigned rev;
     int rc = 0;
-    build_cfg(l, &b, &rev);
+    build_cfg(l, &b, &rev, NULL);
     snprintf(path, sizeof path, "%s/midi.cfg", g_cfg);
     old = read_file(path, MAX_CFG, NULL);
     if (!old || strcmp(old, b.s))
@@ -646,12 +956,45 @@ static int backup_write(const char *path, const char *old, const char *d, size_t
     }
     return 0;
 }
-/* Adds [include name] at the end of file, but before the SAVE_CONFIG block, which must stay last */
+/* d with [include name] added at the end, but before the SAVE_CONFIG block, which must stay last.
+ * d NULL: a new file that starts with head. */
+static void with_include(const char *d, const char *name, const char *head, buf_t *b)
+{
+    const char *at;
+    size_t pos = 0;
+    if (d) {
+        at = !strncmp(d, "#*#", 3) ? d : strstr(d, "\n#*#");
+        pos = at ? (size_t)(at - d) + (at != d) : strlen(d);
+        b_add(b, d, pos);
+        while (b->n && isspace((unsigned char)b->s[b->n - 1]))
+            b->n--;
+        if (b->n)
+            b_str(b, "\n\n");
+    } else
+        b_str(b, head);
+    b_fmt(b, "[include %s]\n", name);
+    if (d && d[pos]) {
+        b_str(b, "\n");
+        b_str(b, d + pos);
+    }
+}
+static void without_include(const char *d, const char *name, buf_t *b)
+{
+    const char *l, *e;
+    b_str(b, "");
+    for (l = d; *l; l = e) {
+        e = strchr(l, '\n');
+        e = e ? e + 1 : l + strlen(l);
+        if (!is_include(l, name))
+            b_add(b, l, (size_t)(e - l));
+    }
+}
+#define MY_HEAD "# Your own Klipper settings: OpenCreator updates don't touch this file.\n\n"
+
 static int add_include(const char *file, const char *name, const char *head)
 {
-    char path[600], *d, *at;
+    char path[600], *d;
     buf_t b = { 0 };
-    size_t pos;
     int rc;
     snprintf(path, sizeof path, "%s/%s", g_cfg, file);
     d = read_file(path, MAX_CFG, NULL);
@@ -664,23 +1007,7 @@ static int add_include(const char *file, const char *name, const char *head)
         free(d);
         return 0;
     }
-    if (d) {
-        at = !strncmp(d, "#*#", 3) ? d : strstr(d, "\n#*#");
-        pos = at ? (size_t)(at - d) + (at != d) : strlen(d);
-        b_add(&b, d, pos);
-        while (b.n && isspace((unsigned char)b.s[b.n - 1]))
-            b.n--;
-        if (b.n)
-            b_str(&b, "\n\n");
-    } else {
-        pos = 0;
-        b_str(&b, head);
-    }
-    b_fmt(&b, "[include %s]\n", name);
-    if (d && d[pos]) {
-        b_str(&b, "\n");
-        b_str(&b, d + pos);
-    }
+    with_include(d, name, head, &b);
     rc = backup_write(path, d, b.s, b.n);
     logmsg(rc ? "ERROR: cannot write %s (%s)" : "%s: added [include %s]", file, rc ? strerror(errno) : name);
     free(d);
@@ -689,26 +1016,41 @@ static int add_include(const char *file, const char *name, const char *head)
 }
 static int del_include(const char *file, const char *name)
 {
-    char path[600], *d, *l, *e;
+    char path[600], *d;
     buf_t b = { 0 };
     int rc = 0;
     snprintf(path, sizeof path, "%s/%s", g_cfg, file);
     if (!(d = read_file(path, MAX_CFG, NULL)))
         return access(path, F_OK) == 0 ? -1 : 0;
     if (has_include(d, name)) {
-        b_str(&b, "");
-        for (l = d; *l; l = e) {
-            e = strchr(l, '\n');
-            e = e ? e + 1 : l + strlen(l);
-            if (!is_include(l, name))
-                b_add(&b, l, (size_t)(e - l));
-        }
+        without_include(d, name, &b);
         rc = backup_write(path, d, b.s, b.n);
         logmsg(rc ? "ERROR: cannot write %s (%s)" : "%s: removed [include %s]", file, rc ? strerror(errno) : name);
         b_free(&b);
     }
     free(d);
     return rc;
+}
+
+/* The included songs of 1.0.0: too many voices for a buzzer. Replaced where nobody changed them. */
+static const uint32_t OLD_SONGS[] = {
+    0x524a3db6, 0xd3f02ab2, 0xd8f7e2c1, 0x92b8f42b, 0xa8a759d1, 0xfb9d1256,
+    0x1cf4893e, 0x638eb9fc, 0xaeba6223, 0x8494ee5c, 0x792fca98, 0x66be5a5e
+};
+static int is_old_song(const char *path)
+{
+    size_t n, i;
+    uint32_t h = 5381;
+    char *d = read_file(path, MAX_MIDI, &n);
+    if (!d)
+        return 0;
+    for (i = 0; i < n; i++)
+        h = h * 33 + (uint8_t)d[i];
+    free(d);
+    for (i = 0; i < sizeof OLD_SONGS / sizeof *OLD_SONGS; i++)
+        if (OLD_SONGS[i] == h)
+            return 1;
+    return 0;
 }
 
 /* Copies the included songs to the midi folder, each one only once: deleted ones don't come back */
@@ -734,11 +1076,11 @@ static void seed(void)
             if (!valid_file(e->d_name))
                 continue;
             snprintf(line, sizeof line, "\n%s\n", e->d_name);
-            if (strstr(b.s, line))
-                continue;
             snprintf(from, sizeof from, "%s/%s", dir, e->d_name);
             snprintf(to, sizeof to, "%s/%s", g_midi, e->d_name);
-            if (access(to, F_OK)) {
+            if (strstr(b.s, line) && !is_old_song(to))
+                continue;
+            if (access(to, F_OK) || is_old_song(to)) {
                 d = read_file(from, MAX_MIDI, &len);
                 if (!d || write_file(to, d, len)) {
                     logmsg("WARNING: cannot copy %s", to);
@@ -747,7 +1089,8 @@ static void seed(void)
                 }
                 free(d);
             }
-            b_str(&b, line + 1);
+            if (!strstr(b.s, line))
+                b_str(&b, line + 1);
         }
         closedir(dp);
     }
@@ -774,7 +1117,7 @@ static int do_install(void)
         logmsg("ERROR: cannot write midi.cfg");
         return 1;
     }
-    if (add_include("my-printer.cfg", "midi.cfg", "# Your own Klipper settings: OpenCreator updates don't touch this file.\n\n") ||
+    if (add_include("my-printer.cfg", "midi.cfg", MY_HEAD) ||
         add_include("printer.cfg", "my-printer.cfg", ""))
         return 1;
     return 0;
@@ -799,11 +1142,26 @@ static int is_tunneled(void)
     const char *m = getenv("OC_MIDI_TUNNEL_MARK");
     return access(m ? m : TUNNEL_MARK, X_OK) == 0;
 }
+/* tunneled: the SBC's Moonraker, as oc-plugin found it; "" if unknown */
+static char g_url[128];     /* uninstall: the SBC where the macros are */
 static const char *moon_url(void)
 {
-    const char *env = getenv("OC_MOONRAKER_URL");
-    return env && strstr(env, "127.0.0.1") ? env : SOC_MOON;
+    static char url[128];
+    const char *env = getenv("OC_MOONRAKER_URL"), *f = getenv("OC_MIDI_URL_FILE");
+    char *d;
+    if (g_url[0])
+        return g_url;
+    if (!is_tunneled())
+        return env && strstr(env, "127.0.0.1") ? env : SOC_MOON;
+    if ((d = read_file(f ? f : URL_FILE, 1024, NULL))) {
+        snprintf(url, sizeof url, "%.*s", (int)strcspn(d, "\r\n"), d);
+        free(d);
+        if (url[0])
+            return url;
+    }
+    return env && *env && !strstr(env, "//127.0.0.1") ? env : "";
 }
+static const char *g_ctype = "application/json", *g_get = "GET";    /* for the next request */
 
 /* Returns the HTTP status, or 0 with a message in err. body is allocated (may be NULL). */
 static int moon(const char *path, const char *json, int timeout_s, char **body, char *err, size_t esz)
@@ -821,7 +1179,7 @@ static int moon(const char *path, const char *json, int timeout_s, char **body, 
     if (body)
         *body = NULL;
     if (!*u) {
-        snprintf(err, esz, "Moonraker address missing");
+        snprintf(err, esz, "SBC address unknown: run oc-plugin moonraker --find");
         return 0;
     }
     h = strstr(u, "://");
@@ -850,11 +1208,17 @@ static int moon(const char *path, const char *json, int timeout_s, char **body, 
         close(fd);
         return 0;
     }
-    b_fmt(&rq, "%s %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n", json ? "POST" : "GET", path, host, port);
+    {   /* our address as the SBC sees it, for its macros */
+        struct sockaddr_in me;
+        socklen_t l = sizeof me;
+        if (!getsockname(fd, (struct sockaddr *)&me, &l))
+            inet_ntop(AF_INET, &me.sin_addr, g_local_ip, sizeof g_local_ip);
+    }
+    b_fmt(&rq, "%s %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n", json ? "POST" : g_get, path, host, port);
     if (g_apikey[0])
         b_fmt(&rq, "X-Api-Key: %s\r\n", g_apikey);
     if (json)
-        b_fmt(&rq, "Content-Type: application/json\r\nContent-Length: %zu\r\n", strlen(json));
+        b_fmt(&rq, "Content-Type: %s\r\nContent-Length: %zu\r\n", g_ctype, strlen(json));
     b_str(&rq, "\r\n");
     if (json)
         b_str(&rq, json);
@@ -1057,6 +1421,121 @@ out:
     return rc;
 }
 
+/* ---- the SBC's config, through its Moonraker ------------------------------------------------ */
+
+static void sbc_mark(char *out, size_t sz) { snprintf(out, sz, "%s/sbc.txt", g_data); }
+
+/* 1 = read (allocated), 0 = no such file, -1 = error */
+static int sbc_get(const char *file, char **txt, char *err, size_t esz)
+{
+    char path[160];
+    int code;
+    snprintf(path, sizeof path, "/server/files/config/%s", file);
+    code = moon(path, NULL, 15, txt, err, esz);
+    return code == 200 && *txt ? 1 : code == 404 ? 0 : -1;
+}
+static int sbc_put(const char *file, const char *txt, char *err, size_t esz)
+{
+    static const char *B = "ocMidiBoundary7d1f3a";
+    char ct[80], path[160], *back = NULL;
+    buf_t b = { 0 };
+    int code, same;
+    b_fmt(&b, "--%s\r\nContent-Disposition: form-data; name=\"root\"\r\n\r\nconfig\r\n", B);
+    b_fmt(&b, "--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n"
+          "Content-Type: application/octet-stream\r\n\r\n", B, file);
+    b_str(&b, txt);
+    b_fmt(&b, "\r\n--%s--\r\n", B);
+    snprintf(ct, sizeof ct, "multipart/form-data; boundary=%s", B);
+    g_ctype = ct;
+    code = moon("/server/files/upload", b.s, 20, NULL, err, esz);
+    g_ctype = "application/json";
+    b_free(&b);
+    if (code != 200 && code != 201)
+        return -1;
+    snprintf(path, sizeof path, "/server/files/config/%s", file);       /* read it back */
+    same = moon(path, NULL, 15, &back, err, esz) == 200 && back && !strcmp(back, txt);
+    free(back);
+    if (!same)
+        snprintf(err, esz, "%s not saved correctly on the SBC", file);
+    return same ? 0 : -1;
+}
+static int sbc_include(const char *file, const char *name, const char *head, char *err, size_t esz)
+{
+    char bak[80], *d = NULL;
+    buf_t b = { 0 };
+    int rc = sbc_get(file, &d, err, esz);
+    if (rc < 0)
+        return -1;
+    if (rc && has_include(d, name)) {
+        free(d);
+        return 0;
+    }
+    snprintf(bak, sizeof bak, "%s.bak-oc-midi", file);
+    with_include(rc ? d : NULL, name, head, &b);
+    rc = (rc && sbc_put(bak, d, err, esz)) || sbc_put(file, b.s, err, esz) ? -1 : 0;
+    if (!rc)
+        logmsg("SBC %s: added [include %s]", file, name);
+    free(d);
+    b_free(&b);
+    return rc;
+}
+static void remote_addr(char *out, size_t sz) { snprintf(out, sz, "%s:%d", g_local_ip, g_port); }
+
+/* midi.cfg on the SBC, and its includes. First the file: Klipper refuses an include without it. */
+static int sbc_sync(const songs_t *l, char *err, size_t esz)
+{
+    char addr[80], mark[600], *old = NULL;
+    buf_t b = { 0 };
+    unsigned rev;
+    int rc = sbc_get("midi.cfg", &old, err, esz);      /* also finds our own address */
+    if (rc < 0)
+        return -1;
+    remote_addr(addr, sizeof addr);
+    build_cfg(l, &b, &rev, addr);
+    rc = !old || strcmp(old, b.s) ? sbc_put("midi.cfg", b.s, err, esz) : 0;
+    free(old);
+    b_free(&b);
+    if (rc || sbc_include("my-printer.cfg", "midi.cfg", MY_HEAD, err, esz))
+        return -1;
+    if ((rc = sbc_get("printer.cfg", &old, err, esz)) != 1) {
+        if (!rc)
+            snprintf(err, esz, "no printer.cfg on the SBC");
+        return -1;
+    }
+    free(old);
+    if (sbc_include("printer.cfg", "my-printer.cfg", "", err, esz))
+        return -1;
+    sbc_mark(mark, sizeof mark);
+    write_file(mark, moon_url(), strlen(moon_url()));
+    return 0;
+}
+static void sbc_remove(void)
+{
+    char mark[600], err[200] = "", *d, *txt = NULL;
+    buf_t b = { 0 };
+    int rc;
+    sbc_mark(mark, sizeof mark);
+    if (!(d = read_file(mark, 200, NULL)))
+        return;
+    snprintf(g_url, sizeof g_url, "%s", d);
+    free(d);
+    rc = sbc_get("my-printer.cfg", &txt, err, sizeof err);
+    if (rc == 1 && has_include(txt, "midi.cfg")) {
+        without_include(txt, "midi.cfg", &b);
+        rc = sbc_put("my-printer.cfg.bak-oc-midi", txt, err, sizeof err) || sbc_put("my-printer.cfg", b.s, err, sizeof err) ? -1 : 1;
+        b_free(&b);
+    }
+    free(txt);
+    if (rc >= 0) {
+        g_get = "DELETE";
+        moon("/server/files/config/midi.cfg", NULL, 15, NULL, err, sizeof err);
+        g_get = "GET";
+        unlink(mark);
+        logmsg("SBC %s: include and midi.cfg removed; restart its Klipper", g_url);
+    } else
+        logmsg("WARNING: SBC %s: %s. Take [include midi.cfg] out of its my-printer.cfg by hand", g_url, err);
+}
+
 static song_t *find_song(songs_t *l, const char *file)
 {
     int i;
@@ -1069,28 +1548,36 @@ static song_t *find_song(songs_t *l, const char *file)
 /* Klipper's side: what plays now, and whether it has loaded the present midi.cfg */
 static void h_state(int fd)
 {
-    char err[200] = "", playing[100] = "", print[24] = "", *js = NULL;
-    int loaded = 0, module = 0;
+    char err[200] = "", playing[100] = "", print[24] = "", addr[80], mark[600], *js = NULL;
+    int loaded = 0, module = 0, tun = is_tunneled(), installed = 1;
     unsigned rev;
     buf_t b = { 0 }, c = { 0 };
     songs_t *l;
-    if (is_tunneled())
-        snprintf(err, sizeof err, "tunneled");
-    else if (moon("/printer/objects/query?print_stats=state&creator5_midi=playing&gcode_macro%20_OC_MIDI=rev", NULL, 5, &js,
-                  err, sizeof err) == 200) {
+    reap();
+    if (moon("/printer/objects/query?print_stats=state&creator5_midi=playing&gcode_macro%20_OC_MIDI=rev", NULL, 5, &js, err,
+             sizeof err) == 200) {
         const char *st = j_get(j_get(js, "result"), "status"), *m = j_get(st, "creator5_midi");
         j_str(j_get(j_get(st, "print_stats"), "state"), print, sizeof print);
-        module = m && j_get(m, "playing");
-        j_str(j_get(m, "playing"), playing, sizeof playing);
+        module = tun || (m && j_get(m, "playing"));
+        if (!tun)
+            j_str(j_get(m, "playing"), playing, sizeof playing);
         l = load_songs();
-        build_cfg(l, &c, &rev);
+        remote_addr(addr, sizeof addr);
+        build_cfg(l, &c, &rev, tun ? addr : NULL);
         free(l);
         b_free(&c);
         loaded = j_num(j_get(j_get(st, "gcode_macro _OC_MIDI"), "rev"), -1) == rev;
     }
     free(js);
-    b_fmt(&b, "{\"ok\":true,\"version\":\"" VERSION "\",\"module\":%s,\"loaded\":%s,\"playing\":", module ? "true" : "false",
-          loaded ? "true" : "false");
+    if (tun) {
+        snprintf(playing, sizeof playing, "%s", g_playing);
+        sbc_mark(mark, sizeof mark);
+        installed = access(mark, F_OK) == 0;
+    }
+    if (!err[0] && g_playerr[0])
+        snprintf(err, sizeof err, "%s", g_playerr);
+    b_fmt(&b, "{\"ok\":true,\"version\":\"" VERSION "\",\"mode\":\"%s\",\"installed\":%s,\"module\":%s,\"loaded\":%s,\"playing\":",
+          tun ? "tunneled" : "soc", installed ? "true" : "false", module ? "true" : "false", loaded ? "true" : "false");
     b_json(&b, playing);
     b_str(&b, ",\"print\":");
     b_json(&b, print);
@@ -1197,13 +1684,20 @@ static void h_import(int fd, req_t *r)
     }
 }
 
-/* Saves songs.conf and midi.cfg; l is freed */
+/* Saves songs.conf and midi.cfg, also on the SBC when its macros are installed; l is freed */
 static void commit(int fd, songs_t *l)
 {
-    int rc = save_songs(l) || write_cfg(l);
+    char mark[600], err[200] = "", m[300];
+    int rc = save_songs(l) || write_cfg(l), sbc = 0;
+    sbc_mark(mark, sizeof mark);
+    if (!rc && is_tunneled() && !access(mark, F_OK))
+        sbc = sbc_sync(l, err, sizeof err);
     free(l);
+    snprintf(m, sizeof m, "saved here, but not on the SBC: %s", err);
     if (rc)
         respond_err(fd, 500, "cannot save the settings");
+    else if (sbc)
+        respond_err(fd, 502, m);
     else
         respond_ok(fd);
 }
@@ -1260,6 +1754,8 @@ static int name_taken(const char *macro)
 {
     char err[160], key[80], path[600], *js = NULL, *cfg;
     int taken = 0;
+    if (!strcmp(macro, "MIDI_STOP"))
+        return 1;
     snprintf(key, sizeof key, "[gcode_macro %s]\n", macro);
     snprintf(path, sizeof path, "%s/midi.cfg", g_cfg);
     if ((cfg = read_file(path, MAX_CFG, NULL)) && strstr(cfg, key)) {
@@ -1325,6 +1821,75 @@ static void h_song(int fd, req_t *r)
     commit(fd, l);
 }
 
+static int printing(const char *js)
+{
+    char st[24];
+    j_str(j_get(j_get(j_get(j_get(js, "result"), "status"), "print_stats"), "state"), st, sizeof st);
+    return !strcmp(st, "printing") || !strcmp(st, "paused");
+}
+
+/* Tunneled: this daemon plays. Never during a print: this board then carries the printer's serial ports. */
+static int play_here(int fd, const song_t *s, char *err, size_t esz)
+{
+    char path[700], *d, *js = NULL;
+    const char *dump = getenv("OC_MIDI_PWM_DUMP");
+    ev_t *ev = NULL;
+    double ms = 0;
+    size_t len;
+    int n = 0, p;
+    if (moon("/printer/objects/query?print_stats=state", NULL, 5, &js, err, esz) != 200)
+        return -1;
+    p = printing(js);
+    free(js);
+    if (p) {
+        snprintf(err, esz, "Not while printing");
+        return -1;
+    }
+    snprintf(path, sizeof path, "%s/%s", g_midi, s->file);
+    if (!(d = read_file(path, MAX_MIDI, &len))) {
+        snprintf(err, esz, "cannot read the file");
+        return -1;
+    }
+    n = midi_read((uint8_t *)d, len, s->speed, s->channel, &ev, &p, &ms, err, esz);
+    free(d);
+    if (n < 0)
+        return -1;
+    player_stop();
+    if (buzzer_ready(err, esz)) {
+        free(ev);
+        return -1;
+    }
+    cmd_pwm("set_wc", PWM_CHANNEL, "1", "0", NULL, NULL);
+    cmd_pwm("enable_channels", PWM_CHANNEL, NULL, NULL, NULL, NULL);
+    g_playerr[0] = 0;
+    fflush(stdout);
+    g_child = fork();
+    if (!g_child) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        close(g_srv);
+        close(fd);
+        if (dump)
+            pwm_dump = fopen(dump, "wb");
+        else {
+            pwm_fd = open("/dev/jz_pwm", O_RDWR);
+            pwm_index = pwm_fd < 0 ? -1 : ioctl(pwm_fd, PWM_REQUEST, PWM_CHANNEL);
+            if (pwm_index < 0)
+                _exit(1);
+        }
+        sound(ev, p, (uint32_t)ms + 1, s->transpose, s->level);
+        _exit(0);
+    }
+    free(ev);
+    if (g_child < 0) {
+        g_child = 0;
+        snprintf(err, esz, "cannot start the player");
+        return -1;
+    }
+    snprintf(g_playing, sizeof g_playing, "%s", s->file);
+    logmsg("playing %s (%.0f s)", s->file, ms / 1000);
+    return 0;
+}
+
 static void h_play(int fd, req_t *r)
 {
     char f[100], err[256] = "";
@@ -1333,20 +1898,22 @@ static void h_play(int fd, req_t *r)
     buf_t b = { 0 };
     int i, ok = 0;
     param(r->query, "file", f, sizeof f);
-    if (is_tunneled())
-        respond_err(fd, 409, "tunneled");
-    else if (!(s = find_song(l, f)))
+    if (!(s = find_song(l, f)))
         respond_err(fd, 404, "song not found");
     else {
-        c5_midi(&b, s);
-        for (i = 0; i < 4 && !ok; i++) {        /* another song may need a moment to stop */
-            ok = gcode(b.s, 10, err, sizeof err);
-            if (ok || !strstr(err, "Already playing"))
-                break;
-            gcode("C5_MIDI_STOP", 10, err, sizeof err);
-            usleep(250000);
+        if (is_tunneled())
+            ok = !play_here(fd, s, err, sizeof err);
+        else {
+            c5_midi(&b, s, NULL);
+            for (i = 0; i < 4 && !ok; i++) {    /* another song may need a moment to stop */
+                ok = gcode(b.s, 10, err, sizeof err);
+                if (ok || !strstr(err, "Already playing"))
+                    break;
+                gcode("C5_MIDI_STOP", 10, err, sizeof err);
+                usleep(250000);
+            }
+            b_free(&b);
         }
-        b_free(&b);
         if (ok)
             respond_ok(fd);
         else
@@ -1364,18 +1931,42 @@ static void h_gcode(int fd, const char *g)
         respond_err(fd, 502, err);
 }
 
+static void h_sbc(int fd)
+{
+    char err[200];
+    songs_t *l = load_songs();
+    if (!is_tunneled())
+        respond_err(fd, 409, "only in tunneled mode");
+    else if (sbc_sync(l, err, sizeof err))
+        respond_err(fd, 502, err);
+    else
+        respond_ok(fd);
+    free(l);
+}
+
 static void h_restart(int fd)
 {
-    char err[200], st[24] = "", *js = NULL;
-    if (moon("/printer/objects/query?print_stats=state", NULL, 10, &js, err, sizeof err) == 200)
-        j_str(j_get(j_get(j_get(j_get(js, "result"), "status"), "print_stats"), "state"), st, sizeof st);
+    char err[200], mark[600], *js = NULL;
+    int busy = moon("/printer/objects/query?print_stats=state", NULL, 10, &js, err, sizeof err) == 200 && printing(js);
     free(js);
-    if (!strcmp(st, "printing") || !strcmp(st, "paused"))
+    sbc_mark(mark, sizeof mark);
+    if (busy)
         respond_err(fd, 409, "the printer is printing: restart Klipper when it's done");
-    else if (moon("/printer/restart", "{}", 20, NULL, err, sizeof err) == 200)
-        respond_ok(fd);
-    else
-        respond_err(fd, 502, err);
+    else {
+        if (is_tunneled() && !access(mark, F_OK)) {     /* songs changed in SoC mode aren't there yet */
+            songs_t *l = load_songs();
+            int rc = sbc_sync(l, err, sizeof err);
+            free(l);
+            if (rc) {
+                respond_err(fd, 502, err);
+                return;
+            }
+        }
+        if (moon("/printer/restart", "{}", 20, NULL, err, sizeof err) == 200)
+            respond_ok(fd);
+        else
+            respond_err(fd, 502, err);
+    }
 }
 
 static void handle(int fd)
@@ -1411,7 +2002,9 @@ static void handle(int fd)
     else if (post && !strcmp(p, "/api/delete")) h_delete(fd, &r);
     else if (post && !strcmp(p, "/api/song")) h_song(fd, &r);
     else if (post && !strcmp(p, "/api/play")) h_play(fd, &r);
+    else if (post && !strcmp(p, "/api/stop") && is_tunneled()) { player_stop(); respond_ok(fd); }
     else if (post && !strcmp(p, "/api/stop")) h_gcode(fd, "C5_MIDI_STOP");
+    else if (post && !strcmp(p, "/api/sbc")) h_sbc(fd);
     else if (post && !strcmp(p, "/api/restart")) h_restart(fd);
     else respond_err(fd, 404, "not found");
     free(r.body);
@@ -1424,6 +2017,7 @@ int main(int argc, char **argv)
     struct sockaddr_in a;
     struct sigaction sa;
     const char *env;
+    double checked = 0;
     int one = 1, i, mode = 0;
 
     /* small heap: one arena, memory back to the system early */
@@ -1450,8 +2044,17 @@ int main(int argc, char **argv)
     env = getenv("OC_MIDI_CONFIG");
     snprintf(g_cfg, sizeof g_cfg, "%s", env && *env ? env : CONFIG_DIR);
     snprintf(g_midi, sizeof g_midi, "%s/midi", g_cfg);
-    if (mode == 2)
-        return do_uninstall();
+    env = getenv("PATH");       /* cmd_pwm */
+    {
+        char path[1024];
+        snprintf(path, sizeof path, "%s:/usr/bin:/usr/sbin:/bin:/sbin:/usr/local/bin:/usr/prog/bin", env ? env : "");
+        setenv("PATH", path, 1);
+    }
+    if (mode == 2) {
+        i = do_uninstall();
+        sbc_remove();
+        return i;
+    }
     if ((mkdir(g_data, 0755) && errno != EEXIST) || (mkdir(g_midi, 0755) && errno != EEXIST))
         logmsg("WARNING: cannot create %s or %s", g_data, g_midi);
     if (mode == 1)
@@ -1479,7 +2082,18 @@ int main(int argc, char **argv)
         struct pollfd pf = { g_srv, POLLIN, 0 };
         struct timeval tv = { 10, 0 };
         int c;
-        if (poll(&pf, 1, -1) <= 0 || (c = accept4(g_srv, NULL, NULL, SOCK_CLOEXEC)) < 0)
+        int n = poll(&pf, 1, g_child ? 500 : -1);
+        reap();
+        if (g_child && mono() - checked > 2) {      /* a print started: the buzzer and this board are needed */
+            char err[160], *js = NULL;
+            checked = mono();
+            if (moon("/printer/objects/query?print_stats=state", NULL, 3, &js, err, sizeof err) == 200 && printing(js)) {
+                logmsg("a print started: music stopped");
+                player_stop();
+            }
+            free(js);
+        }
+        if (n <= 0 || (c = accept4(g_srv, NULL, NULL, SOCK_CLOEXEC)) < 0)
             continue;
         setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
@@ -1488,6 +2102,7 @@ int main(int argc, char **argv)
         malloc_trim(0);
     }
     close(g_srv);
+    player_stop();
     logmsg("stopped");
     return 0;
 }
