@@ -1,0 +1,5 @@
+#!/bin/sh
+# Takes [include midi.cfg] out of my-printer.cfg and deletes midi.cfg. Songs and settings stay.
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+"$SCRIPT_DIR/bin/oc-midi" --uninstall || exit 1
+echo "oc-midi removed. MIDI files stay in config/midi, settings in /usr/data/opencreator/oc-midi-data."

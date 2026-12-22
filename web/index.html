@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OC MIDI</title>
+<style>
+:root{--bg:#171a26;--panel:#1f2434;--panel2:#2a3046;--line:#3b435e;--fg:#eef0f7;--dim:#a6aec6;--acc:#4f8ff7;--red:#d8433b;--gold:#f0bd4f;--green:#58b878}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,"Segoe UI",Roboto,sans-serif;padding-bottom:110px}
+.wrap{max-width:900px;margin:0 auto;padding:0 16px}
+header{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin:18px 0}
+h1{font-size:26px;margin:0;flex:1 1 200px}
+h1 small{font-size:13px;color:var(--dim);font-weight:400}
+h2{font-size:18px;margin:26px 0 8px}
+button,select,input{font:inherit;color:var(--fg);background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px}
+button{cursor:pointer;min-height:40px}
+button:hover{border-color:var(--acc)}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+.pri{background:var(--acc);border-color:var(--acc);color:#0b1020;font-weight:600}
+.red{background:var(--red);border-color:var(--red);color:#fff;font-weight:600}
+.ghost{background:none}
+.song{padding:12px 0;border-bottom:1px solid var(--line)}
+.head{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.t{flex:1 1 230px;min-width:0;overflow-wrap:anywhere}
+.t div{color:var(--dim);font-size:13px}
+.t code{color:var(--green);font-size:13px}
+.on .t b{color:var(--gold)}
+.b{display:flex;gap:6px;flex-wrap:wrap}
+.ed{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin-top:10px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px}
+.grid label{display:block;font-size:14px;color:var(--dim)}
+.grid input,.grid select{width:100%;margin-top:4px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}
+.hint{color:var(--dim);font-size:14px;margin:4px 0 10px}
+.msg{margin:12px 0;padding:10px 12px;border-radius:8px;border:1px solid var(--acc);overflow-wrap:anywhere;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.msg span{flex:1 1 240px}
+.msg.err{border-color:var(--red)}.msg.warn{border-color:var(--gold)}
+#bar{position:fixed;left:0;right:0;bottom:0;background:var(--panel);border-top:1px solid var(--line);padding:10px 0}
+#bar .wrap{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#bar .now{flex:1 1 200px;min-width:0;overflow-wrap:anywhere}
+#bar .now div{color:var(--dim);font-size:13px}
+dialog{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:12px;max-width:440px;width:calc(100% - 32px)}
+dialog::backdrop{background:#000a}
+dialog .row{justify-content:flex-end}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <h1>OC MIDI <small id="ver"></small></h1>
+  <button id="bImp" class="pri" data-t="imp"></button>
+  <select id="lang" aria-label="Lingua / Language"><option value="auto">Auto</option><option value="it">Italiano</option><option value="en">English</option></select>
+  <input type="file" id="file" accept=".mid,.midi,audio/midi" multiple hidden>
+</header>
+<div id="msg" class="msg" role="status" hidden><span></span></div>
+<div id="pend" class="msg warn" hidden><span data-t="pend"></span><button id="bRes" class="pri" data-t="restart"></button></div>
+<div id="bad"></div>
+<div id="songs"></div>
+<p class="hint" id="fold"></p>
+</div>
+<div id="bar"><div class="wrap"><div class="now"><b id="nT"></b><div id="nS"></div></div><button id="bStop" class="red" data-t="stop"></button></div></div>
+<dialog id="dlg"><b id="dT"></b><p id="dP"></p><div class="row"><button id="dNo" class="ghost" data-t="cancel"></button><button id="dYes" class="red"></button></div></dialog>
+<script>
+const VER='1.0.0'; // same as VERSION in src/oc_midi.c
+const T={
+it:{imp:'Importa MIDI',pend:'Le macro sono cambiate. Klipper le vede dopo un riavvio.',restart:'Riavvia Klipper',stop:'Ferma',cancel:'Annulla',play:'Suona',pc:'Ascolta sul PC',halt:'Ferma ascolto',edit:'Macro',exp:'Esporta',del:'Elimina',save:'Salva',close:'Chiudi',ren:'Rinomina',
+notes:'note',none:'nessuna macro',macro:'Nome macro (vuoto = nessuna)',event:'Suona da sola',speed:'Velocità',level:'Volume (1-100)',transpose:'Trasposizione (semitoni)',channel:'Canale',all:'Tutti',fname:'Nome del file',
+ev:{none:'Mai',complete:'Stampa finita',cancelled:'Stampa annullata',error:'Errore di stampa',start:'Avvio di Klipper'},
+ready:'Pronto',playing:'In riproduzione sul buzzer',printing:'La stampante sta stampando: il buzzer resta libero',tun:'Modo tunneled: Klipper gira sulla SBC, che non può usare il buzzer. Torna in SoC per suonare.',nomod:'Klipper non ha [creator5_midi]: riavvia Klipper o aggiorna OpenCreator.',noconn:'Il plugin non risponde',
+dT:'Eliminare il file?',dR:'Riavviare Klipper?',dRp:'I motori si spengono e la home va rifatta.',saved:'Salvato',imported:'Importati: ',refused:'Rifiutati: ',folder:'Cartella dei MIDI: ',badn:'Nome non utilizzabile in una macro: ',res:'Klipper si sta riavviando...',old:'Il programma in esecuzione è la %1, la pagina è la %2: copia in bin/ il binario compilato nuovo e aggiorna il plugin.'},
+en:{imp:'Import MIDI',pend:'The macros have changed. Klipper sees them after a restart.',restart:'Restart Klipper',stop:'Stop',cancel:'Cancel',play:'Play',pc:'Listen on this PC',halt:'Stop listening',edit:'Macro',exp:'Export',del:'Delete',save:'Save',close:'Close',ren:'Rename',
+notes:'notes',none:'no macro',macro:'Macro name (empty = none)',event:'Plays by itself',speed:'Speed',level:'Volume (1-100)',transpose:'Transpose (semitones)',channel:'Channel',all:'All',fname:'File name',
+ev:{none:'Never',complete:'Print finished',cancelled:'Print cancelled',error:'Print error',start:'Klipper start'},
+ready:'Ready',playing:'Playing on the buzzer',printing:'The printer is printing: the buzzer stays free',tun:'Tunneled mode: Klipper runs on the SBC, which cannot use the buzzer. Go back to SoC to play.',nomod:'Klipper has no [creator5_midi]: restart Klipper or update OpenCreator.',noconn:'The plugin does not answer',
+dT:'Delete this file?',dR:'Restart Klipper?',dRp:'The motors turn off and the printer must be homed again.',saved:'Saved',imported:'Imported: ',refused:'Refused: ',folder:'MIDI folder: ',badn:'Name not usable in a macro: ',res:'Klipper is restarting...',old:'The running program is %1, the page is %2: put the newly built binary in bin/ and update the plugin.'}};
+const $=i=>document.getElementById(i),ls={get(k){try{return localStorage.getItem('ocm_'+k)}catch(e){return null}},set(k,v){try{localStorage.setItem('ocm_'+k,v)}catch(e){}}};
+let L,songs=[],bad=[],folder='',st={playing:'',loaded:true,module:true,error:'',print:''},open=null,hearing=null,audio=null,oldv=0;
+const nice=f=>{const s=f.replace(/\.midi?$/i,'').replace(/[_-]+/g,' ');return s[0].toUpperCase()+s.slice(1)};
+const mmss=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0'),enc=encodeURIComponent;
+function el(t,c,x){const e=document.createElement(t);if(c)e.className=c;if(x!==undefined)e.textContent=x;return e}
+function lang(){const v=$('lang').value,k=v=='auto'?((navigator.language||'').startsWith('it')?'it':'en'):v;L=T[k];document.documentElement.lang=k;
+ document.querySelectorAll('[data-t]').forEach(e=>e.textContent=L[e.dataset.t]);draw();bar()}
+function msg(t,e){$('msg').firstChild.textContent=t;$('msg').className='msg'+(e?' err':'');$('msg').hidden=!t}
+async function api(p,body){const o=body===undefined?{}:{method:'POST',headers:{'X-OC-Midi':'1'},body};let r;
+ try{r=await fetch('api/'+p,o)}catch(e){throw Error(L.noconn)}const j=await r.json();if(!r.ok)throw Error(j.error=='tunneled'?L.tun:j.error||r.status);return j}
+const run=f=>async e=>{if(e&&e.preventDefault)e.preventDefault();try{await f(e)}catch(x){msg(x.message,1)}};
+function btn(t,f,c){const b=el('button',c,t);b.type='button';b.onclick=run(f);return b}
+function ask(t,p,y){$('dT').textContent=t;$('dP').textContent=p;$('dYes').textContent=y;const d=$('dlg');d.returnValue='';d.showModal();
+ return new Promise(r=>{$('dYes').onclick=()=>d.close('y');$('dNo').onclick=()=>d.close('');d.onclose=()=>r(d.returnValue=='y')})}
+function dl(u){const a=el('a');a.href=u;a.download='';document.body.append(a);a.click();a.remove()}
+
+// MIDI file -> notes [start s, length s, channel, note, velocity]
+function parse(buf){const d=new DataView(buf),u=new Uint8Array(buf);let p=14,ev=[],n=d.getUint16(10),div=d.getUint16(12),o=0;p=8+d.getUint32(4);
+ const vl=()=>{let v=0,b;do{b=u[p++];v=v*128+(b&127)}while(b&128);return v};
+ while(n--){const end=p+8+d.getUint32(p+4);p+=8;let t=0,s=0;while(p<end){t+=vl();let b=u[p];if(b==255){const k=u[p+1];p+=2;const l=vl();if(k==81)ev.push([t,0,o++,u[p]*65536+u[p+1]*256+u[p+2]]);p+=l;if(k==47)break;continue}
+  if(b==240||b==247){p++;p+=vl();continue}if(b&128){s=b;p++}const k=s&240;if(k==192||k==208){p++;continue}const a=u[p],v=u[p+1];p+=2;
+  if(k==144&&v)ev.push([t,2,o++,s&15,a,v]);else if(k==128||k==144)ev.push([t,1,o++,s&15,a])}p=end}
+ ev.sort((a,b)=>a[0]-b[0]||a[1]-b[1]||a[2]-b[2]);let us=5e5,lt=0,now=0,on={},out=[];
+ for(const e of ev){now+=(e[0]-lt)*us/div/1e6;lt=e[0];if(e[1]==0)us=e[3];else{const k=e[3]*128+e[4];if(on[k]){on[k][1]=now-on[k][0];delete on[k]}if(e[1]==2){const x=[now,.2,e[3],e[4],e[5]];on[k]=x;out.push(x)}}}
+ const t0=out.length?out[0][0]:0;out.forEach(x=>x[0]-=t0);return out}
+function hush(){if(hearing){clearInterval(hearing.t);hearing.g.disconnect();hearing=null;draw()}}
+async function hear(s,o){const was=hearing&&hearing.id;hush();if(was==s.file)return;const r=await fetch('api/file?file='+enc(s.file));if(!r.ok)throw Error(r.status);const n=parse(await r.arrayBuffer());
+ audio=audio||new (window.AudioContext||window.webkitAudioContext)();audio.resume();const g=audio.createGain();g.gain.value=.05+o.level/100*.12;g.connect(audio.destination);
+ const nb=audio.createBuffer(1,2000,audio.sampleRate),nd=nb.getChannelData(0);for(let i=0;i<2000;i++)nd[i]=(Math.random()*2-1)*(1-i/2000);
+ const t0=audio.currentTime+.1,sel=n.filter(x=>!o.channel||x[2]==o.channel-1),len=sel.length?Math.max(...sel.map(x=>x[0]+x[1]))/o.speed:0;let i=0;
+ const tick=()=>{while(i<sel.length&&t0+sel[i][0]/o.speed<audio.currentTime+1){const[a,b,c,k,v]=sel[i++],t=t0+a/o.speed,q=audio.createGain();q.gain.value=v/127;q.connect(g);
+   if(c==9){const x=audio.createBufferSource();x.buffer=nb;x.connect(q);x.start(t)}else{const x=audio.createOscillator();x.type='square';x.frequency.value=440*2**((k+o.transpose-69)/12);x.connect(q);x.start(t);x.stop(t+b/o.speed*.97)}}
+  if(audio.currentTime>t0+len+.2)hush()};
+ hearing={id:s.file,g,t:setInterval(tick,300)};tick();draw()}
+
+function field(k,i,v){const l=el('label','',L[k]);i.name=k;i.value=v;l.append(i);return l}
+function num(a,b,s){const i=el('input');i.type='number';i.min=a;i.max=b;i.step=s;return i}
+function sel(o){const s=el('select');o.forEach(([v,t])=>s.add(new Option(t,v)));return s}
+function editor(s){const f=el('form','ed'),g=el('div','grid');
+ const m=el('input');m.placeholder='MIDI_'+nice(s.file).toUpperCase().replace(/[^A-Z]+/g,'_').replace(/_$/,'');m.autocomplete='off';m.spellcheck=false;m.maxLength=40;m.oninput=()=>{m.value=m.value.toUpperCase().replace(/[^A-Z0-9_]/g,'_')};
+ const n=el('input');n.autocomplete='off';
+ g.append(field('macro',m,s.macro),field('event',sel(Object.entries(L.ev)),s.event),field('level',num(1,100,1),s.level),field('speed',num(.1,10,.05),s.speed),field('transpose',num(-48,48,1),s.transpose),
+  field('channel',sel([[0,L.all],...Array.from({length:16},(_,i)=>[i+1,i+1])]),s.channel),field('fname',n,s.file.replace(/\.midi?$/i,'')));
+ const val=()=>({level:+f.level.value||60,speed:+f.speed.value||1,transpose:+f.transpose.value||0,channel:+f.channel.value});
+ const r=el('div','row'),ok=el('button','pri',L.save);
+ r.append(ok,btn(hearing&&hearing.id==s.file?L.halt:L.pc,()=>hear(s,val())),btn(L.close,()=>{open=null;draw()},'ghost'));f.append(g,r);
+ f.onsubmit=run(async()=>{const q=new URLSearchParams(new FormData(f)),nn=q.get('fname').trim();q.delete('fname');await api('song?file='+enc(s.file),q.toString());
+  if(nn&&nn!=s.file.replace(/\.midi?$/i,''))await api('rename?file='+enc(s.file)+'&to='+enc(nn),'');open=null;msg(L.saved);await load();await poll()});
+ return f}
+function draw(){const a=document.activeElement,box=$('songs');if(open&&box.querySelector('.ed')&&a&&a.closest&&a.closest('.ed')&&a.tagName!='BUTTON')return;box.textContent='';
+ const can=!st.error&&st.module&&st.print!='printing'&&st.print!='paused';
+ songs.forEach(s=>{const d=el('div','song'+(st.playing==s.file?' on':'')),h=el('div','head'),t=el('div','t'),i=el('div');
+  t.append(el('b','',nice(s.file)));i.textContent=s.error?s.error:mmss(s.sec)+', '+s.notes+' '+L.notes+', ';if(!s.error){if(s.macro)i.append(el('code','',s.macro));else i.append(L.none);if(s.event!='none')i.append(', '+L.ev[s.event].toLowerCase())}t.append(i);
+  const b=el('div','b'),p=btn(L.play,async()=>{hush();msg('');await api('play?file='+enc(s.file),'');await poll()},'pri');p.disabled=!can||!!s.error;
+  b.append(p,btn(hearing&&hearing.id==s.file?L.halt:L.pc,()=>hear(s,s)),btn(L.edit,()=>{open=open==s.file?null:s.file;document.activeElement.blur();draw()}),btn(L.exp,()=>dl('api/export?file='+enc(s.file))),
+   btn(L.del,async()=>{if(await ask(L.dT,nice(s.file)+(s.macro?' ('+s.macro+')':''),L.del)){await api('delete?file='+enc(s.file),'');await load();await poll()}}));
+  h.append(t,b);d.append(h);if(open==s.file)d.append(editor(s));box.append(d)});
+ $('fold').textContent=folder?L.folder+folder:'';$('bad').textContent='';
+ bad.forEach(f=>{const m=el('div','msg warn');m.append(el('span','',L.badn+f),btn(L.ren,async()=>{await api('rename?file='+enc(f),'');await load()}));$('bad').append(m)})}
+function bar(){$('nT').textContent=st.playing?nice(st.playing):'OC MIDI';const pr=st.print=='printing'||st.print=='paused';
+ $('nS').textContent=st.error=='tunneled'?L.tun:st.error?st.error:!st.module?L.nomod:pr?L.printing:st.playing?L.playing:L.ready;$('bStop').disabled=!st.playing;$('pend').hidden=!!st.error||st.loaded}
+async function poll(){try{const o=JSON.stringify(st);st=await api('state');$('ver').textContent=st.version;if(st.version!=VER&&!oldv){oldv=1;msg(L.old.replace('%1',st.version).replace('%2',VER),1)}if(o!=JSON.stringify(st))draw();bar()}catch(e){$('nS').textContent=L.noconn}}
+async function load(){const r=await api('songs');songs=r.songs;bad=r.badnames;folder=r.folder;draw()}
+$('bImp').onclick=()=>$('file').click();
+$('file').onchange=run(async()=>{let ok=0,no=[];for(const f of [...$('file').files])try{await api('import?name='+enc(f.name),await f.arrayBuffer());ok++}catch(e){no.push(f.name+': '+e.message)}
+ $('file').value='';msg((ok?L.imported+ok:'')+(no.length?(ok?'. ':'')+L.refused+no.join(' | '):''),no.length);await load()});
+$('bStop').onclick=run(async()=>{await api('stop','');setTimeout(poll,300)});
+$('bRes').onclick=run(async()=>{if(await ask(L.dR,L.dRp,L.restart)){await api('restart','');msg(L.res);setTimeout(()=>msg(''),12000)}});
+$('lang').value=ls.get('lang')||'auto';$('lang').onchange=()=>{ls.set('lang',$('lang').value);lang()};
+lang();run(async()=>{await load();await poll()})();setInterval(()=>{if(!document.hidden)poll()},2000);
+</script>
+</body>
+</html>

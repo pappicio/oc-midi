@@ -1,0 +1,3 @@
+test/md*
+test/work/
+__pycache__/
