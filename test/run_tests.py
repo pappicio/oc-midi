@@ -164,10 +164,21 @@ try:
     m0, p0 = SB["my-printer.cfg"], SB["printer.cfg"]; assert A("api/sbc", "")[0] == 200 and SB["my-printer.cfg"] == m0 + "\n\n[include midi.cfg]\n" and SB["my-printer.cfg.bak-oc-midi"] == m0 and SB["printer.cfg"] == p0 and Q["log"][0] == "midi.cfg"
     assert "creator5_midi" not in SB["midi.cfg"] and '[gcode_macro MIDI_AVVIO2]\ndescription: MIDI: avvio.mid\ngcode:\n    RUN_SHELL_COMMAND CMD=oc_midi PARAMS="http://127.0.0.1:18795/api/play?file=avvio.mid"' in SB["midi.cfg"] and "_OC_MIDI_WATCH" in SB["midi.cfg"]
     t = A("api/state")[1]; assert t["installed"] and not t["loaded"]; assert A("api/restart", "")[0] == 200 and A("api/state")[1]["loaded"]; n = len(Q["log"]); assert A("api/sbc", "")[0] == 200 and len(Q["log"]) == n
-    assert S("errore.mid", macro="SBCMD")[0] == 409 and S("errore.mid", macro="MIDI_ERR")[0] == 200 and "MIDI_ERR" in SB["midi.cfg"] and "MIDI_ERR" in rd("midi.cfg") and "RUN_SHELL" not in rd("midi.cfg")
+    def synced(t=8, want=True):
+        e = time.time() + t
+        while time.time() < e:
+            x = A("api/state")[1]
+            if x["synced"] == want and (want or x.get("sbcerr")): return x
+            time.sleep(.2)
+        raise SystemExit("sync: %s" % x)
+    assert S("errore.mid", macro="SBCMD")[0] == 409 and S("errore.mid", macro="MIDI_ERR")[0] == 200 and synced()["sbc"] == "http://127.0.0.1:17298" and "MIDI_ERR" in SB["midi.cfg"] and "MIDI_ERR" in rd("midi.cfg") and "RUN_SHELL" not in rd("midi.cfg")
     if shutil.which("curl"):                                                  # the macro's own command
         c = re.search(r"command: (.+)", SB["midi.cfg"])[1].split() + ["http://127.0.0.1:18795/api/play?file=avvio.mid"]; assert '"ok":true' in subprocess.run(c, capture_output=True, text=True).stdout and A("api/state")[1]["playing"] == "avvio.mid"; assert '"ok":true' in subprocess.run(c[:-1] + ["http://127.0.0.1:18795/api/stop"], capture_output=True, text=True).stdout
     os.remove(W + "/tunneled.sh"); assert A("api/state")[1]["mode"] == "soc" and A("api/play?file=avvio.mid", "")[0] == 200 and P.playing == "avvio.mid"; P.playing = None; print("ok sbc macros")
+    # a change in SoC mode goes to the SBC too, many changes only once; SBC off: tried again
+    n = Q["log"].count("midi.cfg"); [S(f, level=v) for v in (30, 40, 50) for f in ("errore.mid", "avvio.mid")]; assert S("errore.mid", macro="MIDI_SOC")[0] == 200 and A("api/state")[1]["synced"] is False; synced(); assert "MIDI_SOC" in SB["midi.cfg"] and "MIDI_ERR" not in SB["midi.cfg"] and Q["log"].count("midi.cfg") == n + 1
+    s2.shutdown(); s2.server_close(); t0 = time.time(); assert S("errore.mid", macro="MIDI_OFF")[0] == 200 and time.time() - t0 < .5; assert "not reachable" in synced(want=False)["sbcerr"]
+    s2 = ThreadingHTTPServer(("127.0.0.1", 17298), S2); threading.Thread(target=s2.serve_forever, daemon=True).start(); d.terminate(); d.wait(5); d = subprocess.Popen(BIN + ["--dir", R, "--port", "18795"], env=ENV); time.sleep(1); synced(); assert "MIDI_OFF" in SB["midi.cfg"] and "sbcerr" not in A("api/state")[1]; print("ok sync both ways")
     d.terminate(); assert d.wait(5) == 0; d = subprocess.Popen(BIN + ["--dir", R, "--port", "18795"], env=ENV); time.sleep(1); n = [x["file"] for x in A("api/songs")[1]["songs"]]; assert "jingle_bells.mid" not in n and [x["macro"] for x in A("api/songs")[1]["songs"] if x["file"] == "avvio.mid"] == ["MIDI_AVVIO2"]
     assert inst("--uninstall").returncode == 0; load(); assert "midi.cfg" not in SB and SB["my-printer.cfg"] == m0 + "\n\n" and SB["printer.cfg"] == p0; assert rd("my-printer.cfg").startswith("[gcode_macro MINE]") and "\n[include midi.cfg]" not in rd("my-printer.cfg"); print("ok restart/uninstall\nALL TESTS PASSED")
 finally: d.kill()

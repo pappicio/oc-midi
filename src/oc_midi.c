@@ -10,6 +10,9 @@
  *
  *   oc-midi [--port N] [--dir PLUGIN_DIR]     the daemon
  *   oc-midi --dir PLUGIN_DIR --install        midi.cfg, included from my-printer.cfg, included from printer.cfg
+ *   oc-midi --resolve NAME.local              prints its address (mDNS)
+ *   oc-midi --sbc-cfg IP                      prints the SBC's midi.cfg; IP is the printer's
+ *   oc-midi --link IP                         keeps the macros of the SBC at IP up to date from now on
  *   oc-midi --uninstall                       takes the include and midi.cfg away
  *
  * This file may be distributed under the terms of the GNU GPLv3 license.
@@ -41,7 +44,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION     "1.1.0"
+#define VERSION     "1.2.0"
 #define DATA_DIR    "/usr/data/opencreator/oc-midi-data"
 #define CONFIG_DIR  "/usr/data/opencreator/klipper/config"
 #define TUNNEL_MARK "/usr/data/opencreator/tunneled/tunneled.sh"
@@ -57,6 +60,8 @@
 static char g_dir[512] = ".", g_data[512], g_cfg[512], g_midi[540], g_apikey[128];
 static int g_port = 8795, g_srv = -1;
 static volatile sig_atomic_t g_stop;
+static pid_t g_sync;               /* writes to the SBC */
+static double g_sync_at;           /* when to start it; 0 = nothing to do */
 static pid_t g_child;              /* the player, in tunneled mode */
 static char g_playing[100], g_playerr[200], g_local_ip[64];
 
@@ -1421,6 +1426,73 @@ out:
     return rc;
 }
 
+/* ---- mDNS: one query, answered straight to us (RFC 6762 6.7) --------------------------------- */
+
+static size_t skip_name(const uint8_t *r, size_t o, size_t n)
+{
+    while (o < n) {
+        if (!r[o])
+            return o + 1;
+        if ((r[o] & 0xc0) == 0xc0)
+            return o + 2;
+        o += (size_t)r[o] + 1;
+    }
+    return n;
+}
+static int mdns_resolve(const char *name, char *out, size_t sz, double timeout)
+{
+    uint8_t q[300] = { 0 }, a[1500];
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(5353) };
+    struct timeval tv = { 0, 200000 };
+    double end = mono() + timeout;
+    size_t n = 12, o;
+    int s, i, k;
+    q[5] = 1;
+    while (*name) {
+        size_t l = strcspn(name, ".");
+        if (!l || l > 63 || n + l + 6 > sizeof q)
+            return -1;
+        q[n++] = (uint8_t)l;
+        memcpy(q + n, name, l);
+        n += l;
+        name += l + (name[l] == '.');
+    }
+    n++;
+    q[n + 1] = q[n + 3] = 1;        /* A, IN */
+    n += 4;
+    if ((s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0)) < 0)
+        return -1;
+    inet_pton(AF_INET, "224.0.0.251", &to.sin_addr);
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    for (k = 0; mono() < end; k++) {
+        ssize_t got;
+        if (k % 5 == 0 && sendto(s, q, n, 0, (struct sockaddr *)&to, sizeof to) < 0)
+            break;
+        if ((got = recv(s, a, sizeof a, 0)) < 12)
+            continue;
+        o = 12;
+        for (i = 0; i < (a[4] << 8 | a[5]); i++)
+            o = skip_name(a, o, (size_t)got) + 4;
+        for (i = 0; i < (a[6] << 8 | a[7]); i++) {
+            size_t len;
+            o = skip_name(a, o, (size_t)got);
+            if (o + 10 > (size_t)got)
+                break;
+            len = (size_t)(a[o + 8] << 8 | a[o + 9]);
+            if (o + 10 + len > (size_t)got)
+                break;
+            if (a[o] == 0 && a[o + 1] == 1 && len == 4) {
+                inet_ntop(AF_INET, a + o + 10, out, (socklen_t)sz);
+                close(s);
+                return 0;
+            }
+            o += 10 + len;
+        }
+    }
+    close(s);
+    return -1;
+}
+
 /* ---- the SBC's config, through its Moonraker ------------------------------------------------ */
 
 static void sbc_mark(char *out, size_t sz) { snprintf(out, sz, "%s/sbc.txt", g_data); }
@@ -1479,7 +1551,11 @@ static int sbc_include(const char *file, const char *name, const char *head, cha
     b_free(&b);
     return rc;
 }
-static void remote_addr(char *out, size_t sz) { snprintf(out, sz, "%s:%d", g_local_ip, g_port); }
+static void remote_addr(char *out, size_t sz)
+{
+    const char *t = getenv("OC_MIDI_TEST_IP");
+    snprintf(out, sz, "%s:%d", t ? t : g_local_ip, g_port);
+}
 
 /* midi.cfg on the SBC, and its includes. First the file: Klipper refuses an include without it. */
 static int sbc_sync(const songs_t *l, char *err, size_t esz)
@@ -1509,6 +1585,95 @@ static int sbc_sync(const songs_t *l, char *err, size_t esz)
     write_file(mark, moon_url(), strlen(moon_url()));
     return 0;
 }
+
+/* The SBC is linked once (install.sh, or the button on the page in tunneled mode); from then on every change is
+ * written there too, in both modes, by a child process: an SBC that is off must not slow the page down. */
+static int linked(char *url, size_t sz)
+{
+    char mark[600], *d;
+    sbc_mark(mark, sizeof mark);
+    if (!(d = read_file(mark, 200, NULL)))
+        return 0;
+    snprintf(url, sz, "%.*s", (int)strcspn(d, "\r\n"), d);
+    free(d);
+    return url[0] != 0;
+}
+static void sync_file(const char *name, char *out, size_t sz) { snprintf(out, sz, "%s/%s", g_data, name); }
+static void sync_later(double s)
+{
+    char f[600], url[128];
+    if (!linked(url, sizeof url))
+        return;
+    sync_file("sbc.pending", f, sizeof f);
+    write_file(f, "1", 1);
+    g_sync_at = mono() + s;
+}
+static void sync_run(void)
+{
+    char pend[600], ferr[600], err[200] = "";
+    songs_t *l;
+    int st;
+    if (g_sync && waitpid(g_sync, &st, WNOHANG) == g_sync) {
+        g_sync = 0;
+        if ((!WIFEXITED(st) || WEXITSTATUS(st)) && !g_sync_at)
+            g_sync_at = mono() + 60;
+    }
+    if (g_sync || !g_sync_at || mono() < g_sync_at)
+        return;
+    g_sync_at = 0;
+    fflush(stdout);
+    g_sync = fork();
+    if (g_sync) {
+        if (g_sync < 0)
+            g_sync = 0;
+        return;
+    }
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    signal(SIGTERM, SIG_DFL);
+    close(g_srv);
+    sync_file("sbc.pending", pend, sizeof pend);
+    sync_file("sbc.err", ferr, sizeof ferr);
+    if (!linked(g_url, sizeof g_url))
+        _exit(0);
+    l = load_songs();
+    st = sbc_sync(l, err, sizeof err);
+    if (st)
+        write_file(ferr, err, strlen(err));
+    else {
+        unlink(ferr);
+        unlink(pend);
+    }
+    fflush(stdout);
+    _exit(st ? 1 : 0);
+}
+static int do_link(const char *ip)
+{
+    char mark[600], err[200] = "";
+    struct in_addr a;
+    songs_t *l;
+    int rc;
+    if (inet_pton(AF_INET, ip, &a) != 1) {
+        logmsg("ERROR: not an IP address: %s", ip);
+        return 1;
+    }
+    snprintf(g_url, sizeof g_url, "http://%s:%s", ip, getenv("OC_MIDI_SBC_PORT") ? getenv("OC_MIDI_SBC_PORT") : "7125");
+    sbc_mark(mark, sizeof mark);
+    if (write_file(mark, g_url, strlen(g_url)))
+        return 1;
+    l = load_songs();
+    rc = sbc_sync(l, err, sizeof err);
+    free(l);
+    if (rc)
+        logmsg("WARNING: the SBC's Moonraker (%s): %s. The plugin keeps trying", g_url, err);
+    else
+        logmsg("SBC linked (%s): its macros follow every change", g_url);
+    if (rc) {
+        sync_file("sbc.pending", mark, sizeof mark);
+        write_file(mark, "1", 1);
+    }
+    return 0;
+}
+
 static void sbc_remove(void)
 {
     char mark[600], err[200] = "", *d, *txt = NULL;
@@ -1583,6 +1748,19 @@ static void h_state(int fd)
     b_json(&b, print);
     b_str(&b, ",\"error\":");
     b_json(&b, err);
+    if (linked(mark, sizeof mark)) {
+        char f[600], *e;
+        b_str(&b, ",\"sbc\":");
+        b_json(&b, mark);
+        sync_file("sbc.pending", f, sizeof f);
+        b_fmt(&b, ",\"synced\":%s", access(f, F_OK) ? "true" : "false");
+        sync_file("sbc.err", f, sizeof f);
+        if ((e = read_file(f, 300, NULL))) {
+            b_str(&b, ",\"sbcerr\":");
+            b_json(&b, e);
+            free(e);
+        }
+    }
     b_str(&b, "}");
     respond_buf(fd, &b);
 }
@@ -1684,22 +1862,17 @@ static void h_import(int fd, req_t *r)
     }
 }
 
-/* Saves songs.conf and midi.cfg, also on the SBC when its macros are installed; l is freed */
+/* Saves songs.conf and midi.cfg, soon also on the SBC if linked; l is freed */
 static void commit(int fd, songs_t *l)
 {
-    char mark[600], err[200] = "", m[300];
-    int rc = save_songs(l) || write_cfg(l), sbc = 0;
-    sbc_mark(mark, sizeof mark);
-    if (!rc && is_tunneled() && !access(mark, F_OK))
-        sbc = sbc_sync(l, err, sizeof err);
+    int rc = save_songs(l) || write_cfg(l);
     free(l);
-    snprintf(m, sizeof m, "saved here, but not on the SBC: %s", err);
     if (rc)
         respond_err(fd, 500, "cannot save the settings");
-    else if (sbc)
-        respond_err(fd, 502, m);
-    else
+    else {
+        sync_later(1);      /* several changes in a row: written once */
         respond_ok(fd);
+    }
 }
 
 static void h_rename(int fd, req_t *r)
@@ -2018,6 +2191,7 @@ int main(int argc, char **argv)
     struct sigaction sa;
     const char *env;
     double checked = 0;
+    const char *arg = NULL;
     int one = 1, i, mode = 0;
 
     /* small heap: one arena, memory back to the system early */
@@ -2034,7 +2208,19 @@ int main(int argc, char **argv)
             mode = 1;
         else if (!strcmp(argv[i], "--uninstall"))
             mode = 2;
-        else if (!strcmp(argv[i], "--version")) {
+        else if (!strcmp(argv[i], "--sbc-cfg") && i + 1 < argc) {
+            mode = 3;
+            arg = argv[++i];
+        } else if (!strcmp(argv[i], "--link") && i + 1 < argc) {
+            mode = 4;
+            arg = argv[++i];
+        } else if (!strcmp(argv[i], "--resolve") && i + 1 < argc) {
+            char ip[64];
+            if (mdns_resolve(argv[++i], ip, sizeof ip, 4))
+                return 1;
+            puts(ip);
+            return 0;
+        } else if (!strcmp(argv[i], "--version")) {
             puts(VERSION);
             return 0;
         }
@@ -2059,6 +2245,20 @@ int main(int argc, char **argv)
         logmsg("WARNING: cannot create %s or %s", g_data, g_midi);
     if (mode == 1)
         return do_install();
+    if (mode == 3) {
+        songs_t *l = load_songs();
+        buf_t b = { 0 };
+        unsigned rev;
+        char addr[80];
+        snprintf(addr, sizeof addr, "%s:%d", arg, g_port);
+        build_cfg(l, &b, &rev, addr);
+        fwrite(b.s, 1, b.n, stdout);
+        b_free(&b);
+        free(l);
+        return 0;
+    }
+    if (mode == 4)
+        return do_link(arg);
     seed();
 
     memset(&sa, 0, sizeof sa);
@@ -2078,12 +2278,14 @@ int main(int argc, char **argv)
         return 1;
     }
     logmsg("oc-midi " VERSION " on port %d, songs in %s", g_port, g_midi);
+    sync_later(3);      /* changes made while the SBC was off, or a new version of the plugin */
     while (!g_stop) {
         struct pollfd pf = { g_srv, POLLIN, 0 };
         struct timeval tv = { 10, 0 };
         int c;
-        int n = poll(&pf, 1, g_child ? 500 : -1);
+        int n = poll(&pf, 1, g_child || g_sync ? 500 : g_sync_at ? 1000 : -1);
         reap();
+        sync_run();
         if (g_child && mono() - checked > 2) {      /* a print started: the buzzer and this board are needed */
             char err[160], *js = NULL;
             checked = mono();

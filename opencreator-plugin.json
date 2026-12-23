@@ -1,7 +1,7 @@
 {
   "id": "oc-midi",
   "name": "OpenCreator MIDI",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Web page (port 8795) for the MIDI player of the buzzer: import, play, export MIDI files, give each one a Klipper macro, or let it play when a print ends. Native C daemon.",
   "author": "pappicio",
   "open_link": "http://opencreatorsoc.local:8795",
@@ -16,7 +16,7 @@
   ],
   "scripts": {
     "install": "install.sh",
-    "update": "install.sh",
+    "update": "update.sh",
     "uninstall": "uninstall.sh"
   }
 }

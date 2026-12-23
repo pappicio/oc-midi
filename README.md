@@ -42,12 +42,16 @@ melody, without drums, in a good octave.
 ## Tunneled mode
 
 The songs stay on the printer and this daemon plays them itself, with the mixer of OpenCreator's `c5_buzzer.c` (GPLv3,
-thanks to its authors), because Klipper runs on the SBC. **Install macros on the SBC** writes `midi.cfg` there through
-Moonraker, with its include at the end of `my-printer.cfg`; the macros ask the printer to play with `curl`. Later changes
-follow by themselves, and uninstalling takes them away. A song stops if a print starts.
+thanks to its authors), because Klipper runs on the SBC. The installer asks for the SBC (it proposes
+`opencreatorsbc.local`) and connects once with SSH; the password is not stored. It writes `midi.cfg` there, with its include
+at the end of `my-printer.cfg`; the macros ask the printer to play with `curl`. From then on every change made on the page, in
+SoC or tunneled mode, is written to both, through the SBC's Moonraker; if the SBC is off, the plugin tries again every
+minute. Klipper reads new macros when it starts. An SBC can also be linked later, from the page in tunneled mode.
+Uninstalling takes the macros away from the SBC too. A song stops if a print starts.
 
 ## Tests (on a PC)
 
     gcc -O1 -o test/md src/oc_midi.c -lm && python3 test/run_tests.py /path/to/kalico test/md
+    python3 test/test_install.py test/md
 
 `tools/make_midis.py` builds the included files. License: GPLv3.
