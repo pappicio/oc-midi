@@ -14,24 +14,32 @@ say() { printf '%s\n' "$*" > /dev/tty; }
 ask() { printf '%s' "$1" > /dev/tty; ANSWER=""; read -r ANSWER < /dev/tty || ANSWER=""; [ -n "$ANSWER" ] || ANSWER="${2:-}"; }
 later() { say "$1"; say "Later: oc-plugin update oc-midi, or the button on the plugin's page in tunneled mode."; echo "SBC: not linked."; exit 0; }
 
+known() { sed -n "s/^$1=//p" "${OC_PEER_OUT:-/nonexistent}" 2>/dev/null || true; }    # answers given to oc-peer.sh
 say ""
 say "===== SBC (tunneled mode) ====="
-ask "Is there an SBC (Orange Pi, Raspberry, Radxa...) connected for tunneled mode? [y/N]: " n
+case "$(known PEER)" in
+    no) ANSWER=n ;;
+    yes) ANSWER=y ;;
+    *) ask "Is there an SBC (Orange Pi, Raspberry, Radxa...) connected for tunneled mode? [Y/n]: " y ;;
+esac
 case "$ANSWER" in
     y|Y|yes|YES|Yes|s|S|si|SI|Si) ;;
     *) : > "$DATA/sbc.none"; say "SBC skipped."; echo "SBC: none."; exit 0 ;;
 esac
 rm -f "$DATA/sbc.none"
+HOST="$(known HOST)"
+if [ -z "$HOST" ]; then
 say "Looking for $NAME..."
 IP="$("$BIN" --resolve "$NAME" 2>/dev/null)"
 [ -n "$IP" ] || IP="$(sed -n 's#^http://\([0-9.]*\).*#\1#p' "$DATA/sbc.txt" 2>/dev/null | head -n 1)"
 if [ -n "$IP" ]; then ask "SBC IP address [$IP]: " "$IP"
 else say "$NAME not found."; ask "SBC IP address: " ""; fi
 HOST="$ANSWER"
+fi
 echo "$HOST" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || later "ERROR: an IP address is needed."
-ask "SSH port [22]: " 22; SSHP="$ANSWER"
+SSHP="$(known PORT)"; [ -n "$SSHP" ] || { ask "SSH port [22]: " 22; SSHP="$ANSWER"; }
 case "$SSHP" in ''|*[!0-9]*) later "ERROR: SSH port not valid." ;; esac
-ask "SSH user [pi]: " pi; USR="$ANSWER"
+USR="$(known USER)"; [ -n "$USR" ] || { ask "SSH user [pi]: " pi; USR="$ANSWER"; }
 case "$USR" in ''|-*|*[!A-Za-z0-9._-]*) later "ERROR: SSH user not valid." ;; esac
 command -v ssh >/dev/null 2>&1 || later "ERROR: ssh client missing."
 ME="$(ip -4 route get "$HOST" 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)"
