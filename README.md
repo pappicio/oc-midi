@@ -4,6 +4,9 @@ A web page for the MIDI player of the **Flashforge Creator 5 / 5 Pro** buzzer. T
 `[creator5_midi]` module (thanks to its authors); this plugin manages the files and the macros. Native C daemon, port
 **8795**, Italian / English. No extra packages.
 
+> **Disclaimer:** use this plugin at your own risk. The author takes no responsibility for any damage to the printer,
+> to prints, to property or to people caused by using it.
+
 - play and stop, with volume, speed, transposition and channel for each file
 - listen on the PC first
 - import, export, rename and delete MIDI files (format 0 and 1)
