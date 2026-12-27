@@ -6,6 +6,7 @@
   "author": "pappicio",
   "open_link": "http://opencreatorsoc.local:8795",
   "restart": ["klipper"],
+  "install_on": "printer",
   "requires": {
     "models": ["Creator5", "Creator5Pro"],
     "modes": ["soc", "sbc"]
