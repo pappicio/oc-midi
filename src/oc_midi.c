@@ -44,7 +44,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION     "1.2.0"
+#include "screen.h"
+
+#define VERSION     "1.3.0"
 #define DATA_DIR    "/usr/data/opencreator/oc-midi-data"
 #define CONFIG_DIR  "/usr/data/opencreator/klipper/config"
 #define TUNNEL_MARK "/usr/data/opencreator/tunneled/tunneled.sh"
@@ -1149,9 +1151,8 @@ static int is_tunneled(void)
 }
 /* tunneled: the SBC's Moonraker, as oc-plugin found it; "" if unknown */
 static char g_url[128];     /* uninstall: the SBC where the macros are */
-static const char *moon_url(void)
+static const char *moon_url_in(char *url, size_t sz)
 {
-    static char url[128];
     const char *env = getenv("OC_MOONRAKER_URL"), *f = getenv("OC_MIDI_URL_FILE");
     char *d;
     if (g_url[0])
@@ -1159,12 +1160,24 @@ static const char *moon_url(void)
     if (!is_tunneled())
         return env && strstr(env, "127.0.0.1") ? env : SOC_MOON;
     if ((d = read_file(f ? f : URL_FILE, 1024, NULL))) {
-        snprintf(url, sizeof url, "%.*s", (int)strcspn(d, "\r\n"), d);
+        snprintf(url, sz, "%.*s", (int)strcspn(d, "\r\n"), d);
         free(d);
         if (url[0])
             return url;
     }
     return env && *env && !strstr(env, "//127.0.0.1") ? env : "";
+}
+static const char *moon_url(void)
+{
+    static char url[128];
+    return moon_url_in(url, sizeof url);
+}
+/* For screen.c: called from its threads too, so nothing shared here */
+int midi_moonraker(char *out, size_t sz)
+{
+    char url[128];
+    snprintf(out, sz, "%s", moon_url_in(url, sizeof url));
+    return *out ? 0 : -1;
 }
 static const char *g_ctype = "application/json", *g_get = "GET";    /* for the next request */
 
@@ -1701,6 +1714,19 @@ static void sbc_remove(void)
         logmsg("WARNING: SBC %s: %s. Take [include midi.cfg] out of its my-printer.cfg by hand", g_url, err);
 }
 
+/* For screen.c: the names of the files, one per line */
+char *midi_files(void)
+{
+    songs_t *l = load_songs();
+    buf_t b = { 0 };
+    int i;
+    b_str(&b, "");
+    for (i = 0; i < l->n; i++)
+        b_fmt(&b, "%s\n", l->v[i].file);
+    free(l);
+    return b.s;
+}
+
 static song_t *find_song(songs_t *l, const char *file)
 {
     int i;
@@ -1871,6 +1897,7 @@ static void commit(int fd, songs_t *l)
         respond_err(fd, 500, "cannot save the settings");
     else {
         sync_later(1);      /* several changes in a row: written once */
+        screen_edited();
         respond_ok(fd);
     }
 }
@@ -1902,6 +1929,7 @@ static void h_rename(int fd, req_t *r)
     if ((s = find_song(l, from)))
         snprintf(s->file, sizeof s->file, "%s", file);
     commit(fd, l);
+    screen_renamed(from, file);
 }
 
 static void h_delete(int fd, req_t *r)
@@ -2142,6 +2170,14 @@ static void h_restart(int fd)
     }
 }
 
+static void h_screen(int fd, req_t *r)      /* the page on the touchscreen: what is ticked */
+{
+    int code = 200;
+    char *j = !strcmp(r->method, "POST") ? screen_post(r->body ? r->body : "", r->len, &code) : screen_get();
+    respond(fd, code, "application/json", "", j, strlen(j));
+    free(j);
+}
+
 static void handle(int fd)
 {
     req_t r;
@@ -2168,6 +2204,7 @@ static void handle(int fd)
         free(d);
     } else if (!strcmp(p, "/api/state")) h_state(fd);
     else if (!strcmp(p, "/api/songs")) h_songs(fd);
+    else if (!strcmp(p, "/api/screen")) h_screen(fd, &r);
     else if (!strcmp(p, "/api/file")) h_file(fd, &r, 0);
     else if (!strcmp(p, "/api/export")) h_file(fd, &r, 1);
     else if (post && !strcmp(p, "/api/import")) h_import(fd, &r);
@@ -2278,6 +2315,7 @@ int main(int argc, char **argv)
         return 1;
     }
     logmsg("oc-midi " VERSION " on port %d, songs in %s", g_port, g_midi);
+    screen_start(g_port, g_data, VERSION);
     sync_later(3);      /* changes made while the SBC was off, or a new version of the plugin */
     while (!g_stop) {
         struct pollfd pf = { g_srv, POLLIN, 0 };

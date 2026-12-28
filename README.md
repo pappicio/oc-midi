@@ -42,6 +42,16 @@ A buzzer has no low tones and every voice takes volume from the others. The incl
 light accompaniment. **Clean for the buzzer** (in the Macro panel) makes such a copy of any imported file: only its
 melody, without drums, in a good octave.
 
+## On the touchscreen
+
+With [HappyScreen](https://opencreatorcfw.github.io/happyscreen/) 0.8.0 or newer the touchscreen can have a **MIDI** page. Turn on
+**Add to HappyScreen** in the web page and tick the songs you want there; it is saved at once. It is off until you want it. On the
+screen: **Settings**, **HappyPlugins**, or hold a widget on the home screen and add **MIDI**.
+
+- One button for each ticked song (39 at the most), and **Stop** while one plays. Never during a print.
+- It works in SoC and in tunneled mode. The page talks with this plugin through Moonraker, and only while it is open. The API Server
+  (1.26.0 or newer) puts it there and takes it away.
+
 ## Tunneled mode
 
 The songs stay on the printer and this daemon plays them itself, with the mixer of OpenCreator's `c5_buzzer.c` (GPLv3,
@@ -54,8 +64,9 @@ Uninstalling takes the macros away from the SBC too. A song stops if a print sta
 
 ## Tests (on a PC)
 
-    gcc -O1 -o test/md src/oc_midi.c -lm && python3 test/run_tests.py /path/to/kalico test/md
+    gcc -O1 -pthread -o test/md src/*.c -lm && python3 test/run_tests.py /path/to/kalico test/md
     python3 test/test_install.py test/md
+    python3 test/test_happyscreen.py test/md
 
 `tools/make_midis.py` builds the included files. License: GPLv3.
 
@@ -75,6 +86,7 @@ machines, and installs the missing ones:
 For itself, this plugin also installs or checks:
 
 - `midi.cfg`, included in `my-printer.cfg`, on the Creator and on the SBC (there over SSH)
+- if you turn it on, its page on the touchscreen (removed with the plugin)
 
 - **At install** it asks if an SBC is connected. If yes, it asks IP address (suggested when `opencreatorsbc.local` answers), user `[pi]`,
   SSH port `[22]` and password. Without an SBC, only the Creator side is installed.

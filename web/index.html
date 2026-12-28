@@ -65,31 +65,32 @@ dialog .row{justify-content:flex-end}
 <div id="sbc" class="msg warn" hidden><span data-t="sbcM"></span><button id="bSbc" class="pri" data-t="sbcB"></button></div>
 <div id="bad"></div>
 <div id="songs"></div>
+<div id="hsbar" class="ed" hidden><label><input type="checkbox" id="hs_on"> <b data-t="hsAdd"></b></label><div id="hs_items" class="grid"></div><p class="hint" id="hs_note"></p></div>
 <p class="hint" id="fold"></p>
 <p class="hint" id="sbcL"></p>
 </div>
 <div id="bar"><div class="wrap"><div class="now"><b id="nT"></b><div id="nS"></div></div><label class="vol"><span data-t="vol"></span><input id="vol" type="range" min="5" max="100" step="5"><output id="volV"></output></label><button id="bStop" class="red" data-t="stop"></button></div></div>
 <dialog id="dlg"><b id="dT"></b><p id="dP"></p><div class="row"><button id="dNo" class="ghost" data-t="cancel"></button><button id="dYes" class="red"></button></div></dialog>
 <script>
-const VER='1.2.0'; // same as VERSION in src/oc_midi.c
+const VER='1.3.0'; // same as VERSION in src/oc_midi.c
 const T={
-it:{imp:'Importa MIDI',pend:'Le macro sono cambiate. Klipper le vede dopo un riavvio.',restart:'Riavvia Klipper',stop:'Ferma',vol:'Volume (tutte)',volS:'Volume %1: vale dal prossimo Suona',mix:'misto',cancel:'Annulla',play:'Suona',pc:'Ascolta sul PC',halt:'Ferma ascolto',edit:'Macro',exp:'Esporta',del:'Elimina',save:'Salva',close:'Chiudi',ren:'Rinomina',
+it:{hsAdd:'Aggiungi a HappyScreen',hsOff:'Nessuna pagina sullo schermo della stampante.',hsYes:'La pagina MIDI è sullo schermo della stampante, con le canzoni che spunti qui. Si salva da solo.',hsStop:'Tasto Stop',imp:'Importa MIDI',pend:'Le macro sono cambiate. Klipper le vede dopo un riavvio.',restart:'Riavvia Klipper',stop:'Ferma',vol:'Volume (tutte)',volS:'Volume %1: vale dal prossimo Suona',mix:'misto',cancel:'Annulla',play:'Suona',pc:'Ascolta sul PC',halt:'Ferma ascolto',edit:'Macro',exp:'Esporta',del:'Elimina',save:'Salva',close:'Chiudi',ren:'Rinomina',
 notes:'note',none:'nessuna macro',macro:'Nome macro (vuoto = nessuna)',event:'Suona da sola',speed:'Velocità',level:'Volume (1-100)',transpose:'Trasposizione (semitoni)',channel:'Canale',all:'Tutti',fname:'Nome del file',
 ev:{none:'Mai',complete:'Stampa finita',cancelled:'Stampa annullata',error:'Errore di stampa',start:'Avvio di Klipper'},
 ready:'Pronto',playing:'In riproduzione sul buzzer',printing:'La stampante sta stampando: il buzzer resta libero',tunP:' (tunneled: suona la stampante)',sbcM:'Modo tunneled: qui puoi già suonare. Per avere le macro anche in Klipper vanno scritte sulla SBC (midi.cfg, incluso in my-printer.cfg, con backup).',sbcB:'Installa macro sulla SBC',sOk:'SBC %1: macro sincronizzate',sWait:'SBC %1: sincronizzazione in corso',sErr:'SBC %1: non ancora sincronizzata, riprovo da solo ogni minuto (%2)',sbcOk:'Macro installate sulla SBC. Ora riavvia Klipper.',clean:'Pulisci per il buzzer',cleanOk:'Creato %1: solo la melodia, forte. Ascoltalo e se va meglio elimina l\'originale.',nomod:'Klipper non ha [creator5_midi]: riavvia Klipper o aggiorna OpenCreator.',noconn:'Il plugin non risponde',
 dT:'Eliminare il file?',dR:'Riavviare Klipper?',dRp:'I motori si spengono e la home va rifatta.',saved:'Salvato',imported:'Importati: ',refused:'Rifiutati: ',folder:'Cartella dei MIDI: ',badn:'Nome non utilizzabile in una macro: ',res:'Klipper si sta riavviando...',old:'Il programma in esecuzione è la %1, la pagina è la %2: copia in bin/ il binario compilato nuovo e aggiorna il plugin.'},
-en:{imp:'Import MIDI',pend:'The macros have changed. Klipper sees them after a restart.',restart:'Restart Klipper',stop:'Stop',vol:'Volume (all)',volS:'Volume %1: applies the next time you press Play',mix:'mixed',cancel:'Cancel',play:'Play',pc:'Listen on this PC',halt:'Stop listening',edit:'Macro',exp:'Export',del:'Delete',save:'Save',close:'Close',ren:'Rename',
+en:{hsAdd:'Add to HappyScreen',hsOff:'No page on the printer\'s touchscreen.',hsYes:'The MIDI page is on the printer\'s touchscreen, with the songs you tick here. It is saved by itself.',hsStop:'Stop button',imp:'Import MIDI',pend:'The macros have changed. Klipper sees them after a restart.',restart:'Restart Klipper',stop:'Stop',vol:'Volume (all)',volS:'Volume %1: applies the next time you press Play',mix:'mixed',cancel:'Cancel',play:'Play',pc:'Listen on this PC',halt:'Stop listening',edit:'Macro',exp:'Export',del:'Delete',save:'Save',close:'Close',ren:'Rename',
 notes:'notes',none:'no macro',macro:'Macro name (empty = none)',event:'Plays by itself',speed:'Speed',level:'Volume (1-100)',transpose:'Transpose (semitones)',channel:'Channel',all:'All',fname:'File name',
 ev:{none:'Never',complete:'Print finished',cancelled:'Print cancelled',error:'Print error',start:'Klipper start'},
 ready:'Ready',playing:'Playing on the buzzer',printing:'The printer is printing: the buzzer stays free',tunP:' (tunneled: the printer plays)',sbcM:'Tunneled mode: you can already play here. To have the macros in Klipper too, they must be written to the SBC (midi.cfg, included from my-printer.cfg, with a backup).',sbcB:'Install macros on the SBC',sOk:'SBC %1: macros in sync',sWait:'SBC %1: syncing',sErr:'SBC %1: not in sync yet, trying again every minute (%2)',sbcOk:'Macros installed on the SBC. Now restart Klipper.',clean:'Clean for the buzzer',cleanOk:'Made %1: only the melody, loud. Listen to it, and if it is better delete the original.',nomod:'Klipper has no [creator5_midi]: restart Klipper or update OpenCreator.',noconn:'The plugin does not answer',
 dT:'Delete this file?',dR:'Restart Klipper?',dRp:'The motors turn off and the printer must be homed again.',saved:'Saved',imported:'Imported: ',refused:'Refused: ',folder:'MIDI folder: ',badn:'Name not usable in a macro: ',res:'Klipper is restarting...',old:'The running program is %1, the page is %2: put the newly built binary in bin/ and update the plugin.'}};
 const $=i=>document.getElementById(i),ls={get(k){try{return localStorage.getItem('ocm_'+k)}catch(e){return null}},set(k,v){try{localStorage.setItem('ocm_'+k,v)}catch(e){}}};
-let L,songs=[],bad=[],folder='',st={playing:'',loaded:true,module:true,installed:true,mode:'soc',error:'',print:''},open=null,hearing=null,audio=null,oldv=0;
+let hs=null,L,songs=[],bad=[],folder='',st={playing:'',loaded:true,module:true,installed:true,mode:'soc',error:'',print:''},open=null,hearing=null,audio=null,oldv=0;
 const nice=f=>{const s=f.replace(/\.midi?$/i,'').replace(/[_-]+/g,' ');return s[0].toUpperCase()+s.slice(1)};
 const mmss=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0'),enc=encodeURIComponent;
 function el(t,c,x){const e=document.createElement(t);if(c)e.className=c;if(x!==undefined)e.textContent=x;return e}
 function lang(){const v=$('lang').value,k=v=='auto'?((navigator.language||'').startsWith('it')?'it':'en'):v;L=T[k];document.documentElement.lang=k;
- document.querySelectorAll('[data-t]').forEach(e=>e.textContent=L[e.dataset.t]);draw();bar();vol()}
+ document.querySelectorAll('[data-t]').forEach(e=>e.textContent=L[e.dataset.t]);draw();bar();vol();hsDraw()}
 function msg(t,e){$('msg').firstChild.textContent=t;$('msg').className='msg'+(e?' err':'');$('msg').hidden=!t}
 async function api(p,body){const o=body===undefined?{}:{method:'POST',headers:{'X-OC-Midi':'1'},body};let r;
  try{r=await fetch('api/'+p,o)}catch(e){throw Error(L.noconn)}const j=await r.json();if(!r.ok)throw Error(j.error||r.status);return j}
@@ -156,7 +157,12 @@ function bar(){$('nT').textContent=st.playing?nice(st.playing):'OC MIDI';const p
  $('nS').textContent=st.error?st.error:!st.module?L.nomod:pr?L.printing:(st.playing?L.playing:L.ready)+(st.mode=='tunneled'?L.tunP:'');$('bStop').disabled=!st.playing;$('pend').hidden=!!st.error||st.loaded||!st.installed;$('sbc').hidden=!!st.error||st.installed;
  $('sbcL').textContent=st.sbc?(st.synced?L.sOk:st.sbcerr?L.sErr:L.sWait).replace('%1',st.sbc.replace(/^http:\/\/|:7125$/g,'')).replace('%2',st.sbcerr||''):''}
 async function poll(){try{const o=JSON.stringify(st);st=await api('state');$('ver').textContent=st.version;if(st.mode){const m=$('mode');m.hidden=false;m.className='badge '+st.mode;m.textContent=st.mode=='tunneled'?'Tunneled':'SoC'}if(st.version!=VER&&!oldv){oldv=1;msg(L.old.replace('%1',st.version).replace('%2',VER),1)}if(o!=JSON.stringify(st))draw();bar()}catch(e){$('nS').textContent=L.noconn}}
-async function load(){const r=await api('songs');songs=r.songs;bad=r.badnames;folder=r.folder;draw();vol()}
+async function load(){const r=await api('songs');songs=r.songs;bad=r.badnames;folder=r.folder;draw();vol();hsLoad()}
+async function hsLoad(){try{hs=await api('screen')}catch(e){hs=null}hsDraw()}
+const hsSet=o=>run(async()=>{try{hs=await api('screen',JSON.stringify(o));hsDraw()}finally{setTimeout(hsLoad,3000)}})();
+function hsDraw(){$('hsbar').hidden=!hs;if(!hs)return;$('hs_on').checked=hs.on;$('hs_note').textContent=hs.on?L.hsYes+(hs.note?' '+hs.note:''):L.hsOff;const b=$('hs_items');b.textContent='';if(!hs.on)return;
+ hs.parts.forEach(p=>{const l=el('label'),c=el('input');c.type='checkbox';c.style.width='auto';c.checked=hs.items.includes(p.id);c.onchange=()=>{const o=hs.items.filter(x=>x!=p.id&&hs.parts.some(q=>q.id==x));hsSet({items:c.checked?[...o,p.id]:o})};l.append(c,' '+(p.id=='stop'?L.hsStop:p.text));b.append(l)})}
+$('hs_on').onchange=()=>hsSet({on:$('hs_on').checked});
 let volBusy=0;function vol(){if(volBusy||document.activeElement==$('vol'))return;const v=[...new Set(songs.map(s=>s.level))];$('vol').value=v.length?Math.max(...v):80;$('volV').textContent=v.length>1?L.mix:$('vol').value}
 $('bImp').onclick=()=>$('file').click();
 $('file').onchange=run(async()=>{let ok=0,no=[];for(const f of [...$('file').files])try{await api('import?name='+enc(f.name),await f.arrayBuffer());ok++}catch(e){no.push(f.name+': '+e.message)}
