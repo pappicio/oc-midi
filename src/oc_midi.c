@@ -2,18 +2,19 @@
  * oc-midi: MIDI files on the Creator 5's buzzer, from a web page (oc-plugin startup item).
  *
  * SoC mode: the sound comes from OpenCreator's own [creator5_midi] module (C5_MIDI). This plugin manages its
- * files and writes config/midi.cfg, with a macro for every song that has one and the songs that start by
+ * files and writes config/api-server/oc-midi.cfg, with a macro for every song that has one and the songs that start by
  * themselves (print finished, cancelled, error, Klipper started).
  *
  * Tunneled mode: Klipper runs on the SBC, far from the buzzer. The songs stay here and this daemon plays them,
- * with the mixer of OpenCreator's c5_buzzer.c; the SBC gets a midi.cfg whose macros ask this daemon to play.
+ * with the mixer of OpenCreator's c5_buzzer.c; the SBC gets a
+ * config/mode-monitor/oc-midi.cfg whose macros ask this daemon to play.
  *
  *   oc-midi [--port N] [--dir PLUGIN_DIR]     the daemon
- *   oc-midi --dir PLUGIN_DIR --install        midi.cfg, included from my-printer.cfg, included from printer.cfg
+ *   oc-midi --dir PLUGIN_DIR --install        writes the Klipper config, and takes away the midi.cfg of 1.3.0 and before
  *   oc-midi --resolve NAME.local              prints its address (mDNS)
- *   oc-midi --sbc-cfg IP                      prints the SBC's midi.cfg; IP is the printer's
+ *   oc-midi --sbc-cfg IP                      prints the Klipper config of the SBC; IP is the printer's
  *   oc-midi --link IP                         keeps the macros of the SBC at IP up to date from now on
- *   oc-midi --uninstall                       takes the include and midi.cfg away
+ *   oc-midi --uninstall                       takes the Klipper config away
  *
  * This file may be distributed under the terms of the GNU GPLv3 license.
  */
@@ -46,7 +47,7 @@
 
 #include "screen.h"
 
-#define VERSION     "1.3.0"
+#define VERSION     "1.4.0"
 #define DATA_DIR    "/usr/data/opencreator/oc-midi-data"
 #define CONFIG_DIR  "/usr/data/opencreator/klipper/config"
 #define TUNNEL_MARK "/usr/data/opencreator/tunneled/tunneled.sh"
@@ -888,28 +889,12 @@ static void build_cfg(const songs_t *l, buf_t *b, unsigned *rev, const char *rem
         h = h * 33 + (unsigned char)c.s[n];
     h %= 1000000000;
     b_str(b, "# Written by the oc-midi plugin: change it from its page, edits here are replaced.\n"
-             "# Included at the end of my-printer.cfg; removed when the plugin is uninstalled.\n\n");
+             "# Loaded by the API Server (printer) or the Mode Monitor (SBC); removed when the plugin is uninstalled.\n\n");
     b_fmt(b, "[gcode_macro _OC_MIDI]\nvariable_rev: %u\nvariable_last: ''\ngcode:\n    M400\n\n", h);
     b_add(b, c.s, c.n);
     b_free(&c);
     *rev = h;
 }
-static int write_cfg(const songs_t *l)
-{
-    char path[600], *old;
-    buf_t b = { 0 };
-    unsigned rev;
-    int rc = 0;
-    build_cfg(l, &b, &rev, NULL);
-    snprintf(path, sizeof path, "%s/midi.cfg", g_cfg);
-    old = read_file(path, MAX_CFG, NULL);
-    if (!old || strcmp(old, b.s))
-        rc = write_file(path, b.s, b.n);
-    free(old);
-    b_free(&b);
-    return rc;
-}
-
 /* ---- install / uninstall ----------------------------------------------------------------- */
 
 /* Is this line [include name]? */
@@ -1039,6 +1024,61 @@ static int del_include(const char *file, const char *name)
     return rc;
 }
 
+/* Where our Klipper config goes. The API Server (printer) and the Mode Monitor (SBC) load a folder of Klipper's config, with a
+ * file by their own name in it as a sign; ours goes there, away as soon as they are. With an old version of them: midi.cfg,
+ * included from my-printer.cfg, as before. */
+#define OLD_CFG "midi.cfg"
+#define SOC_SIGN "api-server/api-server.cfg"
+#define SOC_CFG "api-server/oc-midi.cfg"
+#define SBC_SIGN "mode-monitor/mode-monitor.cfg"
+#define SBC_CFG "mode-monitor/oc-midi.cfg"
+
+static int in_cfg(const char *file)
+{
+    char path[600];
+    snprintf(path, sizeof path, "%s/%s", g_cfg, file);
+    return access(path, F_OK) == 0;
+}
+static const char *own_cfg(void) { return in_cfg(SOC_SIGN) ? SOC_CFG : OLD_CFG; }
+
+static int remove_old(void)
+{
+    char path[600];
+    if (!in_cfg(OLD_CFG))
+        return 0;
+    if (del_include("my-printer.cfg", OLD_CFG) || del_include("printer.cfg", OLD_CFG)) {
+        logmsg("ERROR: include not removed, midi.cfg kept");
+        return -1;
+    }
+    snprintf(path, sizeof path, "%s/" OLD_CFG, g_cfg);
+    if (!unlink(path))
+        logmsg("midi.cfg removed");
+    return 0;
+}
+
+/* First the new file, then the old one away: Klipper refuses an include without its file */
+static int write_cfg(const songs_t *l)
+{
+    const char *name = own_cfg();
+    char path[600], *old;
+    buf_t b = { 0 };
+    unsigned rev;
+    int rc = 0;
+    build_cfg(l, &b, &rev, NULL);
+    snprintf(path, sizeof path, "%s/%s", g_cfg, name);
+    old = read_file(path, MAX_CFG, NULL);
+    if (!old || strcmp(old, b.s)) {
+        rc = write_file(path, b.s, b.n);
+        if (!rc && !old)
+            logmsg("%s: written", name);
+    }
+    free(old);
+    b_free(&b);
+    if (!rc && strcmp(name, OLD_CFG))
+        rc = remove_old();
+    return rc;
+}
+
 /* The included songs of 1.0.0: too many voices for a buzzer. Replaced where nobody changed them. */
 static const uint32_t OLD_SONGS[] = {
     0x524a3db6, 0xd3f02ab2, 0xd8f7e2c1, 0x92b8f42b, 0xa8a759d1, 0xfb9d1256,
@@ -1121,9 +1161,11 @@ static int do_install(void)
     rc = write_cfg(l);      /* first the file, then its include: Klipper refuses an include without a file */
     free(l);
     if (rc) {
-        logmsg("ERROR: cannot write midi.cfg");
+        logmsg("ERROR: cannot write %s", own_cfg());
         return 1;
     }
+    if (!strcmp(own_cfg(), SOC_CFG))
+        return 0;
     if (add_include("my-printer.cfg", "midi.cfg", MY_HEAD) ||
         add_include("printer.cfg", "my-printer.cfg", ""))
         return 1;
@@ -1132,14 +1174,10 @@ static int do_install(void)
 static int do_uninstall(void)
 {
     char path[600];
-    if (del_include("my-printer.cfg", "midi.cfg") || del_include("printer.cfg", "midi.cfg")) {
-        logmsg("ERROR: include not removed, midi.cfg kept");
-        return 1;
-    }
-    snprintf(path, sizeof path, "%s/midi.cfg", g_cfg);
+    snprintf(path, sizeof path, "%s/" SOC_CFG, g_cfg);
     if (!unlink(path))
-        logmsg("midi.cfg removed");
-    return 0;
+        logmsg(SOC_CFG " removed");
+    return remove_old() ? 1 : 0;
 }
 
 /* ---- Moonraker ---------------------------------------------------------------------------- */
@@ -1522,12 +1560,15 @@ static int sbc_get(const char *file, char **txt, char *err, size_t esz)
 static int sbc_put(const char *file, const char *txt, char *err, size_t esz)
 {
     static const char *B = "ocMidiBoundary7d1f3a";
+    const char *base = strrchr(file, '/');
     char ct[80], path[160], *back = NULL;
     buf_t b = { 0 };
     int code, same;
     b_fmt(&b, "--%s\r\nContent-Disposition: form-data; name=\"root\"\r\n\r\nconfig\r\n", B);
+    if (base)
+        b_fmt(&b, "--%s\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\n%.*s\r\n", B, (int)(base - file), file);
     b_fmt(&b, "--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n"
-          "Content-Type: application/octet-stream\r\n\r\n", B, file);
+          "Content-Type: application/octet-stream\r\n\r\n", B, base ? base + 1 : file);
     b_str(&b, txt);
     b_fmt(&b, "\r\n--%s--\r\n", B);
     snprintf(ct, sizeof ct, "multipart/form-data; boundary=%s", B);
@@ -1570,30 +1611,71 @@ static void remote_addr(char *out, size_t sz)
     snprintf(out, sz, "%s:%d", t ? t : g_local_ip, g_port);
 }
 
-/* midi.cfg on the SBC, and its includes. First the file: Klipper refuses an include without it. */
+/* 1 = midi.cfg and its include are not on the SBC (any more), -1 = error */
+static int sbc_remove_old(char *err, size_t esz)
+{
+    char *txt = NULL;
+    buf_t b = { 0 };
+    int rc = sbc_get("my-printer.cfg", &txt, err, esz), code;
+    if (rc == 1 && has_include(txt, OLD_CFG)) {
+        without_include(txt, OLD_CFG, &b);
+        rc = sbc_put("my-printer.cfg.bak-oc-midi", txt, err, esz) || sbc_put("my-printer.cfg", b.s, err, esz) ? -1 : 1;
+        b_free(&b);
+    }
+    free(txt);
+    if (rc < 0)
+        return -1;
+    g_get = "DELETE";
+    code = moon("/server/files/config/" OLD_CFG, NULL, 15, NULL, err, esz);
+    g_get = "GET";
+    err[0] = 0;
+    if (code == 200)
+        logmsg("SBC: midi.cfg removed");
+    return 1;
+}
+
+/* Our config on the SBC. First the file: Klipper refuses an include without it. */
 static int sbc_sync(const songs_t *l, char *err, size_t esz)
 {
     char addr[80], mark[600], *old = NULL;
+    const char *name;
     buf_t b = { 0 };
     unsigned rev;
-    int rc = sbc_get("midi.cfg", &old, err, esz);      /* also finds our own address */
+    int rc = sbc_get(SBC_SIGN, &old, err, esz);      /* also finds our own address */
     if (rc < 0)
+        return -1;
+    free(old);
+    old = NULL;
+    name = rc ? SBC_CFG : OLD_CFG;
+    if (sbc_get(name, &old, err, esz) < 0)
         return -1;
     remote_addr(addr, sizeof addr);
     build_cfg(l, &b, &rev, addr);
-    rc = !old || strcmp(old, b.s) ? sbc_put("midi.cfg", b.s, err, esz) : 0;
+    rc = !old || strcmp(old, b.s) ? sbc_put(name, b.s, err, esz) : 0;
     free(old);
+    old = NULL;
     b_free(&b);
-    if (rc || sbc_include("my-printer.cfg", "midi.cfg", MY_HEAD, err, esz))
+    if (rc)
         return -1;
-    if ((rc = sbc_get("printer.cfg", &old, err, esz)) != 1) {
-        if (!rc)
-            snprintf(err, esz, "no printer.cfg on the SBC");
-        return -1;
+    if (!strcmp(name, SBC_CFG)) {
+        if ((rc = sbc_get(OLD_CFG, &old, err, esz)) < 0)
+            return -1;
+        free(old);
+        if (rc && sbc_remove_old(err, esz) < 0)
+            return -1;
+    } else {
+        if (sbc_include("my-printer.cfg", OLD_CFG, MY_HEAD, err, esz))
+            return -1;
+        if ((rc = sbc_get("printer.cfg", &old, err, esz)) != 1) {
+            if (!rc)
+                snprintf(err, esz, "no printer.cfg on the SBC");
+            return -1;
+        }
+        free(old);
+        if (sbc_include("printer.cfg", "my-printer.cfg", "", err, esz))
+            return -1;
     }
-    free(old);
-    if (sbc_include("printer.cfg", "my-printer.cfg", "", err, esz))
-        return -1;
+    err[0] = 0;
     sbc_mark(mark, sizeof mark);
     write_file(mark, moon_url(), strlen(moon_url()));
     return 0;
@@ -1689,29 +1771,20 @@ static int do_link(const char *ip)
 
 static void sbc_remove(void)
 {
-    char mark[600], err[200] = "", *d, *txt = NULL;
-    buf_t b = { 0 };
-    int rc;
+    char mark[600], err[200] = "", *d;
     sbc_mark(mark, sizeof mark);
     if (!(d = read_file(mark, 200, NULL)))
         return;
     snprintf(g_url, sizeof g_url, "%s", d);
     free(d);
-    rc = sbc_get("my-printer.cfg", &txt, err, sizeof err);
-    if (rc == 1 && has_include(txt, "midi.cfg")) {
-        without_include(txt, "midi.cfg", &b);
-        rc = sbc_put("my-printer.cfg.bak-oc-midi", txt, err, sizeof err) || sbc_put("my-printer.cfg", b.s, err, sizeof err) ? -1 : 1;
-        b_free(&b);
-    }
-    free(txt);
-    if (rc >= 0) {
+    if (sbc_remove_old(err, sizeof err) > 0) {
         g_get = "DELETE";
-        moon("/server/files/config/midi.cfg", NULL, 15, NULL, err, sizeof err);
+        moon("/server/files/config/" SBC_CFG, NULL, 15, NULL, err, sizeof err);
         g_get = "GET";
         unlink(mark);
-        logmsg("SBC %s: include and midi.cfg removed; restart its Klipper", g_url);
+        logmsg("SBC %s: the macros are removed; restart its Klipper", g_url);
     } else
-        logmsg("WARNING: SBC %s: %s. Take [include midi.cfg] out of its my-printer.cfg by hand", g_url, err);
+        logmsg("WARNING: SBC %s: %s. Take [include midi.cfg] out of its my-printer.cfg by hand, and delete " SBC_CFG, g_url, err);
 }
 
 /* For screen.c: the names of the files, one per line */
@@ -1958,7 +2031,7 @@ static int name_taken(const char *macro)
     if (!strcmp(macro, "MIDI_STOP"))
         return 1;
     snprintf(key, sizeof key, "[gcode_macro %s]\n", macro);
-    snprintf(path, sizeof path, "%s/midi.cfg", g_cfg);
+    snprintf(path, sizeof path, "%s/%s", g_cfg, own_cfg());
     if ((cfg = read_file(path, MAX_CFG, NULL)) && strstr(cfg, key)) {
         free(cfg);
         return 0;

@@ -26,12 +26,12 @@ The binary goes to `bin/oc-midi` and must be there before installing.
 | Path | What |
 |---|---|
 | `config/midi/` | the MIDI files; the included ones are copied there once each |
-| `config/midi.cfg` | written by the plugin: `[creator5_midi]` with folder and default volume, and the macros (`MIDI_STOP` stops the music) |
-| `config/my-printer.cfg` | gets `[include midi.cfg]` at the end; created if missing |
-| `config/printer.cfg` | gets `[include my-printer.cfg]` before the SAVE_CONFIG block, only if missing |
+| `config/api-server/oc-midi.cfg` | written by the plugin: `[creator5_midi]` with folder and default volume, and the macros (`MIDI_STOP` stops the music) |
 | `/usr/data/opencreator/oc-midi-data/` | settings |
 
-Changed files are backed up first (`*.bak-oc-midi`). Uninstalling removes the include and `midi.cfg`; MIDI files and
+The API Server (1.29.0 or later) loads that folder. Until 1.3.0 the macros were in `config/midi.cfg`, included from
+`my-printer.cfg`: the update moves them, after a backup (`*.bak-oc-midi`). With an older API Server they stay there.
+Uninstalling removes the file; MIDI files and
 settings stay. Klipper sees new or changed macros after a restart (button on the page, refused during a print).
 
 The buzzer does not play during a print.
@@ -56,8 +56,8 @@ screen: **Settings**, **HappyPlugins**, or hold a widget on the home screen and 
 
 The songs stay on the printer and this daemon plays them itself, with the mixer of OpenCreator's `c5_buzzer.c` (GPLv3,
 thanks to its authors), because Klipper runs on the SBC. The installer asks for the SBC (it proposes
-`opencreatorsbc.local`) and connects once with SSH; the password is not stored. It writes `midi.cfg` there, with its include
-at the end of `my-printer.cfg`; the macros ask the printer to play with `curl`. From then on every change made on the page, in
+`opencreatorsbc.local`) and connects once with SSH; the password is not stored. It writes `config/mode-monitor/oc-midi.cfg` there,
+that the Mode Monitor (2.13.0 or later) loads; the macros ask the printer to play with `curl`. From then on every change made on the page, in
 SoC or tunneled mode, is written to both, through the SBC's Moonraker; if the SBC is off, the plugin tries again every
 minute. Klipper reads new macros when it starts. An SBC can also be linked later, from the page in tunneled mode.
 Uninstalling takes the macros away from the SBC too. A song stops if a print starts.
@@ -85,7 +85,7 @@ machines, and installs the missing ones:
 
 For itself, this plugin also installs or checks:
 
-- `midi.cfg`, included in `my-printer.cfg`, on the Creator and on the SBC (there over SSH)
+- its Klipper config, `oc-midi.cfg`, on the Creator and on the SBC (there over SSH)
 - if you turn it on, its page on the touchscreen (removed with the plugin)
 
 - **At install** it asks if an SBC is connected. If yes, it asks IP address (suggested when `opencreatorsbc.local` answers), user `[pi]`,
