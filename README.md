@@ -14,6 +14,17 @@ A web page for the MIDI player of the **Flashforge Creator 5 / 5 Pro** buzzer. T
 - let a file play by itself: print finished, print cancelled, print error, Klipper start
 - 12 files included: 8 Christmas and classic tunes, all traditional or public domain, and 4 short signals
 
+## Printer or SBC?
+
+| Where | Plugin |
+|---|---|
+| **Creator 5** (this one, native C) | `oc-plugin install https://github.com/pappicio/oc-midi` |
+| **SBC** (Python, nothing stays in memory on the printer) | `oc-plugin install https://github.com/pappicio/oc-tunneled-midi` |
+
+Only one of the two is installed. If an SBC is found this installer asks where, and with 256 MB of memory it proposes the SBC. Both work
+in SoC and in tunneled mode. To move it there: install the other one on the SBC (it copies songs, macros and settings, then stops),
+`oc-plugin remove oc-midi` here, and install the other one again.
+
 ## Build and install
 
     make clean && make CROSS_COMPILE=/path/to/mips-xburst2-linux-gnu-

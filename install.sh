@@ -6,9 +6,16 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 BIN="$SCRIPT_DIR/bin/oc-midi"
 [ -f "$BIN" ] || { echo "ERROR: compiled daemon not found: $BIN (build it with make, see README)"; exit 1; }
 "$BIN" --version >/dev/null || { echo "ERROR: $BIN does not run on this printer"; exit 1; }
+# one MIDI player is enough: stop if the SBC has its own. An update only says it
+sh "$SCRIPT_DIR/scripts/oc-side.sh" only oc-tunneled-midi "OpenCreator MIDI" 8795 "${1:-}"
 OC_PEER_OUT="$(mktemp 2>/dev/null || echo "/tmp/oc-peer.$$")"; export OC_PEER_OUT    # its answers, for the SBC step below
 # Other side (SoC / SBC), mDNS, API Server and Mode Monitor: asks, and installs only what is missing. Never fatal.
-sh "$SCRIPT_DIR/scripts/oc-peer.sh" soc "${1:-}" || true
+OC_PEER_KEEP=1 sh "$SCRIPT_DIR/scripts/oc-peer.sh" soc "${1:-}" || true
+if [ "${1:-}" != --update ]; then
+    # here or on the SBC?
+    OC_SBC_NOTE="The SBC has to stay on" \
+        sh "$SCRIPT_DIR/scripts/oc-side.sh" choose oc-tunneled-midi "OpenCreator MIDI" 8795 --any-size || { rm -f "$OC_PEER_OUT"; exit 1; }
+fi
 "$BIN" --dir "$SCRIPT_DIR" --install
 sh "$SCRIPT_DIR/sbc_setup.sh" "$SCRIPT_DIR" ${1:-} || true
 rm -f "$OC_PEER_OUT"
