@@ -15,6 +15,7 @@ ask() { printf '%s' "$1" > /dev/tty; ANSWER=""; read -r ANSWER < /dev/tty || ANS
 later() { say "$1"; say "Later: oc-plugin update oc-midi, or the button on the plugin's page in tunneled mode."; echo "SBC: not linked."; exit 0; }
 
 known() { sed -n "s/^$1=//p" "${OC_PEER_OUT:-/nonexistent}" 2>/dev/null || true; }    # answers given to oc-peer.sh
+[ "$(known KLIPPER)" != no ] || { echo "No Klipper on the SBC: there is nothing to set there."; exit 0; }
 say ""
 say "===== SBC (tunneled mode) ====="
 case "$(known PEER)" in
