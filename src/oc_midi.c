@@ -46,6 +46,7 @@
 #include <unistd.h>
 
 #include "screen.h"
+#include "oc_peer.h"
 
 #define VERSION     "1.4.0"
 #define DATA_DIR    "/usr/data/opencreator/oc-midi-data"
@@ -1492,6 +1493,8 @@ static size_t skip_name(const uint8_t *r, size_t o, size_t n)
 }
 static int mdns_resolve(const char *name, char *out, size_t sz, double timeout)
 {
+    if (oc_peer_known(name, out, sz) == 0)
+        return 0;
     uint8_t q[300] = { 0 }, a[1500];
     struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(5353) };
     struct timeval tv = { 0, 200000 };
